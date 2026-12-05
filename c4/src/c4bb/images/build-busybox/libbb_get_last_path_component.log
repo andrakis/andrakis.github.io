@@ -1,0 +1,6 @@
+;;   tree: folded 49 - inlined 0 - spliced 0 ( 0 with an exit label) - dropped 29 functions
+warning: passing argument 1 of strrchr discards const qualifier (in function bb_basename)
+warning: passing argument 1 of strrchr discards const qualifier (in function bb_get_last_path_component_nostrip)
+;; c4opt: 117 -> 114 instructions in 2 rounds
+;;   fold 3  mul->shl 0  adj0 0  jmp-next 0  threaded 0  dead 0  tail 0  fused 0
+;; c4lc: third_party/busybox/libbb/get_last_path_component.c - 27287 bytes - src/c4bb/images/build-busybox/libbb_get_last_path_component.c4o

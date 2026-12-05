@@ -11,6 +11,10 @@ HUNTBGIN.RTL
 HUNTBGIN.WAD
 LICENSE.TXT
 REMOTE1.RTS
+SW.RTS
+SWBUILD.TXT
+SWLIC.TXT
+SWSW.GRP
 VENDOR.DOC
 a_airpor
 a_atlant
@@ -123,6 +127,7 @@ sail.c4r
 snake.c4r
 solitaire.c4r
 spider.c4r
+sw.c4r
 taipei.c4r
 testcurs.c4r
 tetris.c4r

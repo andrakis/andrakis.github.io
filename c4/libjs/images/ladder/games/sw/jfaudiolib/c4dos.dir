@@ -1,0 +1,10 @@
+include/
+jfaudiolib.xcodeproj/
+src/
+third-party/
+Makefile
+Makefile.deps
+Makefile.msvc
+Makefile.msvcshared
+Makefile.shared
+c4dos.dir

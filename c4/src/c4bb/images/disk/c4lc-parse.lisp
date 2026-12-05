@@ -270,6 +270,20 @@
 (define p:structs nil)     ;; (("Name" TYPEID) ...)
 (define p:nstructs 0)
 (define p:typedefs nil)    ;; (("Name" TYPE) ...)
+;; Function typedefs, `typedef int ANIMATOR(short);` (Shadow Warrior's
+;; game.h): (("Name" TOKENS) ...), TOKENS its parameter list from ( to ).
+;; The name is in p:typedefs too, as its return type. A declaration of
+;; one, `ANIMATOR DoBunnyMove, NullBunny;`, declares functions: the
+;; parameter list is put back after each name, and the declarator reads
+;; a prototype as it would have. `ANIMATOR *p` is a pointer to such a
+;; function: a word, as every function pointer is here (p:fnty).
+(define p:fntds nil)
+(define p:fnbase false)    ;; the declaration's base is one: its TOKENS
+;; ... kept for the whole declaration, from where it starts: each of its
+;; declarators begins from it, since a prototype's parameter list (or a
+;; cast in an initializer) sets p:fnbase for its own base types
+(define p:fndecl false)
+(define p:fnstarred false) ;; and the declarator had a *
 (define p:pending nil)     ;; structdef nodes awaiting emission
 
 ;; type id for a struct name, registering a forward reference if new
@@ -317,6 +331,7 @@
 	(begin
 		(define isu (= (p:kind) 'Union))
 		(p:advance)
+		(define notag (if (= (p:kind) 'Id) false true))
 		(define n
 			(if (= (p:kind) 'Id)
 				(begin (define v (p:value)) (p:advance) v)
@@ -329,13 +344,15 @@
 			(begin
 				(p:advance)
 				(define ms (p:members (list)))
-				(define lay (p:slayout ms isu 0 0 1 (list)))
+				(define lay (p:slayout0 ms isu))
 				(define recs (p:reverse (p:second lay)))
 				(set! p:slayouts (p:cons (list ty (head lay) recs (index lay 2)) p:slayouts))
 				(set! p:pending (p:cons
 					(list 'structdef n ty isu ms (head lay) recs)
 					p:pending)))
 			nil)
+		;; after the body, whose own members set it
+		(set! p:anontag notag)
 		ty)))
 
 ;; ---- layout (M9) ----
@@ -374,7 +391,8 @@
 		(if (p:svalue? ty) (index (p:slay ty) 3)
 		(begin
 			(define s (p:ctysize ty))
-			(if (< s p:WORD) s p:WORD)))))))
+			;; -mms-bitfields: a long long or double to 8 (as MSVC)
+			(if (if p:msbf true (< s p:WORD)) s p:WORD)))))))
 ;; #pragma pack(n) caps a member's alignment at n, and with it its
 ;; struct's: p:pack is the n in force, 0 for none. A struct keeps the
 ;; alignment it was laid out with.
@@ -412,11 +430,115 @@
 		(set! p:pack (head as))))))))
 ;; n rounded up to a multiple of a
 (define p:alignup (lambda (n a) (* a (/ (+ n (- a 1)) a))))
+;; ---- bit-fields (docs/c4cxx-plan.md 3.9) ----
+;;
+;; A member `T name : W` is W bits of a unit of T's size, which the
+;; generator loads whole, shifts and masks. Its record has a sixth element,
+;; (USIZE BITOFF WIDTH SIGNED BOOL), OFF being the unit's offset and TYPE
+;; the type its value has: int, unless it is unsigned and as wide as int.
+;; Two layouts, as gcc's two:
+;;   - gcc's (i386 System V), by default: a field starts at the next bit
+;;     unless it would cross a boundary of its type's alignment, and then
+;;     at that boundary; `T : 0` goes to the next one; an unnamed field
+;;     adds nothing to the struct's alignment. Not under a #pragma pack
+;;     that lowers a field type's alignment (gcc packs the bits across
+;;     the units then), which needs the other layout.
+;;   - MSVC's, under -mms-bitfields (gcc's -mms-bitfields, as Blood is
+;;     built): a unit of the field's type holds the fields that follow
+;;     while they are of a type of its size and fit; any other member, or
+;;     `T : 0`, closes it. A long long or double is then aligned to 8, as
+;;     a scalar is to its size, in a struct.
+(define p:msbf false)     ;; -mms-bitfields
+(define p:bfu nil)        ;; MSVC's: the open unit, (OFF SIZE BITSUSED)
+(define p:bfend nil)      ;; gcc's: the bit after the last member, while they are bit-fields
+;; an integer type a bit-field may have (not long long, float, a pointer)
+(define p:bitty? (lambda (ty)
+	(if (= ty p:CHAR) true (if (= ty p:INT) true
+	(if (= ty p:UCHAR) true (if (= ty p:SCHAR) true (if (= ty p:SHORT) true
+	(if (= ty p:USHORT) true (if (= ty p:UINT) true (if (= ty p:ULONG) true
+	(= ty p:BOOL)))))))))))
+(define p:bfuns? (lambda (ty)
+	;; plain char is UCHAR itself under -funsigned-char (p:specdone)
+	(if (= ty p:UCHAR) true (if (= ty p:USHORT) true (if (= ty p:UINT) true
+	(if (= ty p:ULONG) true (= ty p:BOOL)))))))
+;; the widest a field of type ty may be: its bits (an unsigned int's
+;; value is 32 bits on a 64-bit target too)
+(define p:bfmax (lambda (ty)
+	(if (= ty p:BOOL) 1
+	(if (if (= ty p:UINT) (= p:WORD 8) false) 32
+	(* 8 (p:ctysize ty))))))
+;; the record of a named field, unit at uo, bits from bo
+(define p:bfrec (lambda (m uo bo)
+	(begin
+		(define ty (head m))
+		(define w (index m 4))
+		(define uns (p:bfuns? ty))
+		(list (p:second m) uo
+			(if (if uns (= w (* 8 p:WORD)) false) ty p:INT)
+			nil (if (= (index m 3) nil) 0 (index m 3))
+			(list (p:ctysize ty) bo w (not uns) (= ty p:BOOL))))))
+;; a bit-field member m: returns what p:slayout's recursion takes next,
+;; (OFF MAX ALIGN ACC)
+(define p:bflay (lambda (m isu off mx al acc)
+	(begin
+		(define ty (head m))
+		(define n (p:second m))
+		(define w (index m 4))
+		(if (p:bitty? ty) nil (p:die "a bit-field of a type other than an integer type"))
+		(if (< w 0) (p:die "a bit-field of negative width") nil)
+		(if (> w (p:bfmax ty)) (p:die "a bit-field wider than its type") nil)
+		(if (if (= w 0) (not (= n nil)) false) (p:die "a named bit-field of width 0") nil)
+		(define s (p:ctysize ty))
+		(define na (p:talign ty))
+		(define a (p:palign na))
+		(if p:msbf (p:bflay/ms m isu off mx al acc n w s a)
+		(begin
+			(if (< a na) (p:die "a bit-field in a packed struct takes -mms-bitfields") nil)
+			(p:bflay/gcc m isu off mx al acc n w s a))))))
+(define p:bflay/gcc (lambda (m isu off mx al acc n w s a)
+	(begin
+		(define ub (* 8 a))
+		(define sb0 (if isu 0 (if (= p:bfend nil) (* 8 off) p:bfend)))
+		(define sb (if (= w 0) (p:alignup sb0 ub)
+			(if (= (/ sb0 ub) (/ (+ sb0 (- w 1)) ub)) sb0 (p:alignup sb0 ub))))
+		(define eb (+ sb w))
+		(define uo (* a (/ sb ub)))
+		(set! p:bfend (if isu nil eb))
+		(list
+			(if isu off (/ (+ eb 7) 8))
+			(if (> (/ (+ w 7) 8) mx) (/ (+ w 7) 8) mx)
+			(if (if (= n nil) false (> a al)) a al)
+			(if (= n nil) acc (p:cons (p:bfrec m uo (- sb (* 8 uo))) acc))))))
+(define p:bflay/ms (lambda (m isu off mx al acc n w s a)
+	(if (= w 0)
+		(begin (set! p:bfu nil) (list off mx al acc))
+	(begin
+		(define fits (if isu false (if (= p:bfu nil) false
+			(if (= (p:second p:bfu) s) (<= (+ (p:third p:bfu) w) (* 8 s)) false))))
+		(define uo (if isu 0 (if fits (head p:bfu) (p:alignup off a))))
+		(define bo (if fits (p:third p:bfu) 0))
+		(set! p:bfu (if isu nil (list uo s (+ bo w))))
+		(list
+			(if isu off (if fits off (+ uo s)))
+			(if (> s mx) s mx)
+			(if (> a al) a al)
+			(if (= n nil) acc (p:cons (p:bfrec m uo bo) acc)))))))
+(define p:slayout0 (lambda (ms isu)
+	(begin
+		(set! p:bfu nil)
+		(set! p:bfend nil)
+		(p:slayout ms isu 0 0 1 (list)))))
 ;; returns (SIZE REVRECORDS ALIGN)
 (define p:slayout (lambda (ms isu off mx al acc)
 	(if (empty? ms)
 		(list (p:alignup (if isu mx off) al) acc al)
+	(if (if (> (length (head ms)) 4) (not (= (index (head ms) 4) nil)) false)
+		(begin
+			(define r (p:bflay (head ms) isu off mx al acc))
+			(next p:slayout (tail ms) isu (head r) (p:second r) (p:third r) (index r 3)))
 	(begin
+		(set! p:bfu nil)
+		(set! p:bfend nil)
 		(define m (head ms))           ;; (TYPE NAME ASIZE [Q])
 		(define mty (head m))
 		(define asz (p:third m))
@@ -433,7 +555,7 @@
 			(if isu off (+ at msize))
 			(if (> msize mx) msize mx)
 			(if (> a al) a al)
-			(p:cons (list (p:second m) at mty bytes (if (= q nil) 0 q)) acc))))))
+			(p:cons (list (p:second m) at mty bytes (if (= q nil) 0 q)) acc)))))))
 ;; the record of member n of struct type ty
 (define p:smember (lambda (ty n)
 	(begin
@@ -442,17 +564,52 @@
 (define p:findrec (lambda (n l)
 	(if (empty? l) false
 	(if (= (head (head l)) n) (head l)
-	(next p:findrec n (tail l))))))
+	;; a member of an anonymous struct or union member (p:members), at
+	;; its offset in this one
+	(if (= (head (head l)) "@")
+		(begin
+			(define a (head l))
+			(define r (p:findrec n (index (p:slay (index a 2)) 2)))
+			(if r (p:cons (head r) (p:cons (+ (p:second a) (p:second r)) (tail (tail r))))
+				(next p:findrec n (tail l))))
+	(next p:findrec n (tail l)))))))
 (define p:members (lambda (acc)
 	(if (= (p:kind) 'Rbrace)
 		(begin (p:advance) (p:reverse acc))
 	(begin
+		(set! p:anontag false)
 		(define bt (p:basetype nil))
 		(if (= bt nil) (p:die "bad struct member type") nil)
-		(next p:members/2 bt p:bq acc)))))
+		;; `struct { ... };` or `union { ... };` with no tag and no name: an
+		;; anonymous member (C11), whose members are this struct's at its
+		;; offset. It is laid out as any member, named "@", which no
+		;; source can say, and p:findrec and c4lc-gen's g:mfind look
+		;; through it.
+		(if (if p:anontag (= (p:kind) 'Semi) false)
+			(begin
+				(p:advance)
+				(next p:members (p:cons (list bt "@" nil) acc)))
+		(next p:members/2 bt p:bq acc))))))
+;; did the last struct or union specifier have no tag (p:structtype)?
+(define p:anontag false)
 (define p:members/2 (lambda (bt bq acc)
 	(begin
 		(define ty0 (p:stars bt bq))
+		(if (= (p:kind) 'Colon)
+			;; an unnamed bit-field, `int : 3;` or `int : 0;`: layout only
+			(begin
+				(p:advance)
+				(define w0 (p:const "bit-field width"))
+				(next p:members/3 bt bq (p:cons (list ty0 nil nil 0 w0) acc)))
+		(p:members/4 bt bq acc ty0)))))
+(define p:members/3 (lambda (bt bq acc)
+	(if (= (p:kind) 'Comma)
+		(begin (p:advance) (next p:members/2 bt bq acc))
+	(begin
+		(p:expect 'Semi "semicolon after struct member")
+		(next p:members acc)))))
+(define p:members/4 (lambda (bt bq acc ty0)
+	(begin
 		(define fp (if (p:fnptr?) (p:fnptrdecl) false))
 		(define ty (if fp p:fnty ty0))
 		(define q (if fp 0 p:sq))
@@ -461,15 +618,17 @@
 		(define n (if fp (head fp) (p:value)))
 		(if fp nil (p:advance))
 		(define size (if fp (p:second fp) (p:arraysize/t ty)))
+		;; `name : W`, a bit-field (TYPE NAME nil Q WIDTH)
+		(define bw (if (if fp false (if (= size nil) (= (p:kind) 'Colon) false))
+			(begin (p:advance) (p:const "bit-field width"))
+			nil))
 		(define acc2 (p:cons
-			(p:qnode (list (if (= size nil) ty (+ (p:elemty ty) p:PTR)) n size)
-				(if (= size nil) q (bit:shl q 2)))
+			(if (= bw nil)
+				(p:qnode (list (if (= size nil) ty (+ (p:elemty ty) p:PTR)) n size)
+					(if (= size nil) q (bit:shl q 2)))
+				(list ty n nil q bw))
 			acc))
-		(if (= (p:kind) 'Comma)
-			(begin (p:advance) (next p:members/2 bt bq acc2))
-		(begin
-			(p:expect 'Semi "semicolon after struct member")
-			(next p:members acc2))))))
+		(next p:members/3 bt bq acc2))))
 
 ;; optional base type: any run of the specifiers C allows -- const,
 ;; volatile, signed, unsigned, short, long, int, char, a struct/union, or
@@ -477,7 +636,43 @@
 ;; seen, or `unsigned T;` could never declare a T). Nothing at all ->
 ;; default d (nil marks "no type seen" for callers that must know). The
 ;; qualifiers land in p:bq.
-(define p:basetype (lambda (d) (p:spec d 0 0 0 0 0 0 0 nil)))
+(define p:basetype (lambda (d)
+	(begin
+		;; looked for before p:spec, whose struct members call this again:
+		;; the declaration's own base is what is left in p:fnbase
+		(define fb (p:fntd-at p:toks))
+		(define r (p:spec d 0 0 0 0 0 0 0 nil))
+		(set! p:fnbase fb)
+		r)))
+;; the parameter tokens of the function typedef these tokens start with,
+;; past any qualifiers; false if they start with none
+(define p:fntd-at (lambda (toks)
+	(begin
+		(define k (head (head toks)))
+		(if (if (= k 'Const) true (= k 'Volatile)) (next p:fntd-at (tail toks))
+		(if (= k 'Id)
+			(begin
+				(define n (p:second (head toks)))
+				(define a (p:assoc n p:fntds))
+				(if a (if (p:assoc n p:typedefs) (p:second a) false) false))
+		false)))))
+;; after a declarator's stars: a function typedef's own name declares a
+;; function, so its parameter list goes back in after the name
+(define p:fnsplice (lambda ()
+	(if (if p:fnbase (if p:fnstarred false (= (p:kind) 'Id)) false)
+		(set! p:toks (p:cons (head p:toks) (+ p:fnbase (tail p:toks))))
+		nil)))
+;; from a '(' to its matching ')', inclusive, as a list of tokens
+(define p:grabparens (lambda (d acc)
+	(begin
+		(define t (head p:toks))
+		(define k (head t))
+		(if (= k 'Eof) (p:die "unterminated parameter list")
+		(begin
+			(p:advance)
+			(define d2 (if (= k 'Lparen) (+ d 1) (if (= k 'Rparen) (- d 1) d)))
+			(if (= d2 0) (p:reverse (p:cons t acc))
+			(next p:grabparens d2 (p:cons t acc))))))))
 (define p:spec (lambda (d q sg un sh lg ch it bt)
 	(begin
 		(define k (p:kind))
@@ -489,7 +684,9 @@
 		(if (= k 'Unsigned) (begin (p:advance) (next p:spec d q sg 1 sh lg ch it bt))
 		(if (= k 'Short) (begin (p:advance) (next p:spec d q sg un 1 lg ch it bt))
 		(if (= k 'Long) (begin (p:advance) (next p:spec d q sg un sh (+ lg 1) ch it bt))
-		(if (if (= k 'Char) true (= k 'Void)) (begin (p:advance) (next p:spec d q sg un sh lg 1 it bt))
+		;; ch 2: plain char under -funsigned-char (p:specdone)
+		(if (= k 'Char) (begin (p:advance) (next p:spec d q sg un sh lg (if p:uchar 2 1) it bt))
+		(if (= k 'Void) (begin (p:advance) (next p:spec d q sg un sh lg 1 it bt))
 		(if (= k 'Int) (begin (p:advance) (next p:spec d q sg un sh lg ch 1 bt))
 		;; long double is double
 		(if (= k 'Float) (begin (p:advance) (next p:spec d q sg un sh 0 ch it p:FLOAT))
@@ -499,11 +696,14 @@
 				(define st (p:structtype))
 				(next p:spec d q sg un sh lg ch it st))
 		;; enum [TAG] [{ ... }] is a type wherever one may be written
-		;; (M7b): an int, whose constants the body defines on the way
+		;; (M7b): an int, whose constants the body defines on the way;
+		;; under -fshort-enums the type its values need (p:enumty)
 		(if (if bare (= k 'Enum) false)
 			(begin
 				(p:enumspec)
-				(next p:spec d q sg un sh lg ch 1 bt))
+				(if p:shortenums
+					(next p:spec d q sg un sh lg ch it p:enumty)
+				(next p:spec d q sg un sh lg ch 1 bt)))
 		(if (if bare (= k 'Id) false)
 			(begin
 				(define a (p:assoc (p:value) p:typedefs))
@@ -512,12 +712,12 @@
 						(p:advance)
 						(next p:spec d (bit:or q (index a 2)) sg un sh lg ch it (p:second a)))
 				(p:specdone d q sg un sh lg ch it bt)))
-		(p:specdone d q sg un sh lg ch it bt)))))))))))))))))
+		(p:specdone d q sg un sh lg ch it bt))))))))))))))))))
 (define p:specdone (lambda (d q sg un sh lg ch it bt)
 	(begin
 		(set! p:bq q)
 		(if (= bt nil)
-			(if (= ch 1) (if (= un 1) p:UCHAR (if (= sg 1) p:SCHAR p:CHAR))
+			(if (> ch 0) (if (= un 1) p:UCHAR (if (= sg 1) p:SCHAR (if (= ch 2) p:UCHAR p:CHAR)))
 			(if (= sh 1) (if (= un 1) p:USHORT p:SHORT)
 			(if (> lg 1)
 				(if (= p:WORD 4) (if (= un 1) p:ULL p:LL) (if (= un 1) p:ULONG p:INT))
@@ -556,9 +756,14 @@
 ;; ty -> ty + 2 per star, and the mask q of the base moves up a level
 ;; per star. The declarator's mask is left in p:sq.
 (define p:stars (lambda (ty q)
-	(if (= (p:kind) 'Mul) (begin (p:advance) (next p:stars (+ ty p:PTR) (bit:shl q 2)))
-	(if (= (p:kind) 'Const) (begin (p:advance) (next p:stars ty (bit:or q 1)))
-	(if (= (p:kind) 'Volatile) (begin (p:advance) (next p:stars ty (bit:or q 2)))
+	(if (if p:fnbase (= (p:kind) 'Mul) false)
+		;; `F *p`, F a function typedef: a function pointer, a word
+		(begin (p:advance) (set! p:fnstarred true) (p:stars/2 p:INT (bit:shl q 2)))
+	(begin (set! p:fnstarred false) (p:stars/2 ty q)))))
+(define p:stars/2 (lambda (ty q)
+	(if (= (p:kind) 'Mul) (begin (p:advance) (next p:stars/2 (+ ty p:PTR) (bit:shl q 2)))
+	(if (= (p:kind) 'Const) (begin (p:advance) (next p:stars/2 ty (bit:or q 1)))
+	(if (= (p:kind) 'Volatile) (begin (p:advance) (next p:stars/2 ty (bit:or q 2)))
 	(begin (set! p:sq q) (set! p:lastty ty) ty))))))
 ;; the type p:stars made last: a function pointer declarator's return type
 (define p:lastty 1)
@@ -653,6 +858,7 @@
 		(if (if (= h 'member) true (= h 'arrow))
 			(begin
 				(define r (p:membrec e what))
+				(if (> (length r) 5) (p:die "sizeof of a bit-field") nil)
 				(if (= (index r 3) nil) (p:tysize (p:third r)) (index r 3)))
 		(p:tysize (p:ctyof e what))))))))
 ;; the record of the member a member or arrow node names
@@ -694,6 +900,8 @@
 			(set! p:ct p:INT)
 			(if (= 0 v) 1 0))
 	(if (p:numtok? (p:kind)) (p:numtok)
+	(if (p:lltok? (p:kind)) (p:llconst what)
+	(if (= (p:kind) 'And) (p:constaddr what)
 	(if (= (p:kind) 'Sizeof) (p:constsizeof what)
 	(if (if (= (p:kind) 'Lparen) (p:declstart-tok? (head (tail p:toks))) false)
 		(p:constcast what)
@@ -713,7 +921,50 @@
 				(if (= sc false) (p:die (+ what " must be an integer constant"))
 					(begin (p:advance) (set! p:ct (index sc 2)) (p:second sc)))
 				(begin (p:advance) (set! p:ct p:INT) ev)))
-	(p:die (+ what " must be an integer constant")))))))))))))
+	(p:die (+ what " must be an integer constant")))))))))))))))
+
+;; A long long literal in a constant (libbb.h's BB_FATAL_SIGS, built of
+;; (1LL << SIGHUP) and the rest). At 32 bits its value is two words,
+;; (LO HI), and a constant folds in one: a literal that fits a word is
+;; that word -- int for ll, unsigned long for ull, the types c4fc's lexer,
+;; which keeps the low word, gives them -- and a wider one is refused.
+(define p:llconst (lambda (what)
+	(begin
+		(define k (p:kind))
+		(define v (p:value))
+		(define lo (head v))
+		(define hi (p:second v))
+		(if (if (= k 'NumLL) (= hi (if (< lo 0) -1 0)) (= hi 0)) nil
+			(p:die (+ what ": a long long constant wider than a word")))
+		(p:advance)
+		(set! p:ct (if (= k 'NumLL) p:INT p:ULONG))
+		lo)))
+
+;; &X in a constant: offsetof as libc.h spells it, ((int)&((T *)0)->m)
+;; (libbb.h's LSA_LEN_SIZE = offsetof(len_and_sockaddr, u)). X is a chain
+;; of -> and . from a constant pointer, and its address is that pointer
+;; plus the members' offsets; nothing else has a constant address here.
+;; c4fc's CADDR is the same.
+(define p:constaddr (lambda (what)
+	(begin
+		(p:advance)
+		(define v (p:caddr (p:expr 21) what))
+		(set! p:ct p:INT)
+		v)))
+(define p:caddr (lambda (e what)
+	(if (if (= (head e) 'arrow) true (= (head e) 'member))
+		(begin
+			(define base (if (= (head e) 'arrow) (p:cptr (p:second e) what) (p:caddr (p:second e) what)))
+			(define r (p:membrec e what))
+			(if (> (length r) 5) (p:die (+ what ": the address of a bit-field")) nil)
+			(+ base (p:second r)))
+	(p:die (+ what ": only offsetof's &((T *)0)->m has a constant address here")))))
+;; the value of the pointer a member chain starts from: (T *)0
+(define p:cptr (lambda (e what)
+	(if (= (head e) 'cast) (p:cptr (index e 2) what)
+	(if (= (head e) 'num) (p:second e)
+	(if (= (head e) 'addr) (p:caddr (p:second e) what)
+	(p:die (+ what ": only offsetof's &((T *)0)->m has a constant address here")))))))
 
 ;; a cast in a constant, `case (Uint32)KMOD_SHIFT << 16:` (step 4 of
 ;; docs/ports-feasibility.md §8): the operand converted as the generated
@@ -1379,6 +1630,18 @@
 		(set! p:inner nil)
 		(if wrap (p:expect 'Rparen ") in a function pointer declarator") nil)
 		(p:expect 'Rparen ") in a function pointer declarator")
+		(if (= (p:kind) 'Brak) (p:arrptrdecl n size stars)
+			(p:fnptrdecl/2 n size stars rt)))))
+;; `T (*p)[N][M]`, `(T (*)[N])`: a pointer to an array, which is a row of
+;; T's (M9) -- Blood's `static byte (*gammaTable)[256]` -- the innermost
+;; dimension wrapped first, as p:elemty wraps them; c4fc's FNPTR-DECL too
+(define p:arrptrdecl (lambda (n size stars)
+	(begin
+		(define dims (p:innerdims (list)))
+		(set! p:fnty (+ stars (+ (p:rowwrap p:lastty (p:reverse dims)) p:PTR)))
+		(list n size))))
+(define p:fnptrdecl/2 (lambda (n size stars rt)
+	(begin
 		(if (= (p:kind) 'Lparen) nil (p:die "parameter list of a function pointer expected"))
 		(define hasfp (p:fpparams? p:toks 0))
 		;; only then parsed: a struct first named in a list is not given an
@@ -1534,13 +1797,15 @@
 				(p:advance)
 				(if (= (p:kind) 'Id)
 					(begin
-						(define n (p:value))
+						;; a static local by the global's name it now has
+						;; (Shadow Warrior's tables of its state rings)
+						(define n (p:srename (p:value)))
 						(p:advance)
 						(list 'fnaddr n))
 				(p:die "& initializer requires a name")))
 		(if (p:initname?)
 			(begin
-				(define fn (p:value))
+				(define fn (p:srename (p:value)))
 				(p:advance)
 				(list 'name fn))
 		(list 'num (p:const "initializer"))))))))))))))
@@ -1649,19 +1914,55 @@
 (define p:enumdecl (lambda ()
 	(begin
 		(p:advance)
-		(if (= (p:kind) 'Lbrace) nil (p:advance))  ;; skip optional tag
+		(define tag nil)
+		(if (= (p:kind) 'Lbrace) nil (begin (set! tag (p:value)) (p:advance)))  ;; the optional tag
 		(if (= (p:kind) 'Lbrace)
 			(begin
 				(p:advance)
-				(p:cons 'enum (p:enumbody 0 (list))))
-		(list 'enum)))))
+				(define cs (p:enumbody 0 (list)))
+				(p:enumtag tag cs)
+				(p:cons 'enum cs))
+		(begin (p:enumtag tag nil) (list 'enum))))))
 ;; enum as a type specifier: the keyword, an optional tag, an optional
 ;; body, whose constants p:enumbody defines
 (define p:enumspec (lambda ()
 	(begin
 		(p:advance)
-		(if (= (p:kind) 'Id) (p:advance) nil)
-		(if (= (p:kind) 'Lbrace) (begin (p:advance) (p:enumbody 0 (list))) nil))))
+		(define tag nil)
+		(if (= (p:kind) 'Id) (begin (set! tag (p:value)) (p:advance)) nil)
+		(define cs (if (= (p:kind) 'Lbrace) (begin (p:advance) (p:enumbody 0 (list))) nil))
+		(p:enumtag tag cs)
+		cs)))
+
+;; -fshort-enums (gcc's flag, and Watcom's enums): an enum's type is the
+;; smallest that holds its constants -- unsigned char, unsigned short or
+;; unsigned int when none is negative, else signed char, short or int --
+;; and its tag keeps that type for `enum TAG` without a body. Without the
+;; flag every enum is an int, as before. The type is left in p:enumty.
+(define p:uchar false)       ;; -funsigned-char: plain char is unsigned char
+(define p:shortenums false)  ;; -fshort-enums
+(define p:enumty 1)
+(define p:enumtags nil)      ;; (("TAG" TYPE) ...), under -fshort-enums
+(define p:enumtag (lambda (tag cs)
+	(if p:shortenums
+		(begin
+			(if (= cs nil)
+				(begin
+					(define a (if (= tag nil) false (p:assoc tag p:enumtags)))
+					(set! p:enumty (if a (p:second a) p:INT)))
+			(begin
+				(set! p:enumty (p:enumfit cs 0 0 true))
+				(if (= tag nil) nil (set! p:enumtags (p:cons (list tag p:enumty) p:enumtags))))))
+	nil)))
+(define p:enumfit (lambda (cs lo hi first)
+	(if (empty? cs)
+		(if (>= lo 0)
+			(if (<= hi 255) p:UCHAR (if (<= hi 65535) p:USHORT p:UINT))
+		(if (if (>= lo -128) (<= hi 127) false) p:SCHAR
+		(if (if (>= lo -32768) (<= hi 32767) false) p:SHORT p:INT)))
+	(begin
+		(define v (p:second (head cs)))
+		(next p:enumfit (tail cs) (if first v (if (< v lo) v lo)) (if first v (if (> v hi) v hi)) false)))))
 (define p:enumbody (lambda (i acc)
 	(if (= (p:kind) 'Rbrace)
 		(begin (p:advance) (p:reverse acc))
@@ -1736,6 +2037,11 @@
 		(if r (p:second r) n))))
 (define p:statics (lambda (bt bq)
 	(begin
+		;; its new name from the start: its own initializer may name it,
+		;; as Shadow Warrior's state rings do (static STATE s[] = { ...,
+		;; &s[1] }), and the name there must be the global's
+		(define pn (p:declname p:toks))
+		(if pn (set! p:srenames (p:cons (list pn (+ (+ p:curfn ".") pn)) p:srenames)) nil)
 		(define d (p:declarator bt bq 8))
 		(if (= (head d) 'global) nil (p:die "a static local must be a variable"))
 		(define n (index d 2))
@@ -1751,6 +2057,13 @@
 			(+ (list (head d) (p:second d) m) (tail (tail (tail d)))) p:pending))
 		(if (= (p:kind) 'Comma) (begin (p:advance) (next p:statics bt bq))
 		(p:expect 'Semi "semicolon after a static declaration")))))
+;; the name a declarator at these tokens declares, past its stars and
+;; qualifiers; false when it is not a plain one
+(define p:declname (lambda (ts)
+	(begin
+		(define k (head (head ts)))
+		(if (if (= k 'Mul) true (if (= k 'Const) true (= k 'Volatile))) (next p:declname (tail ts))
+		(if (= k 'Id) (p:second (head ts)) false)))))
 ;; a function and the static locals its body queued: they go first
 (define p:hoist (lambda (acc)
 	(if (empty? p:pending) acc
@@ -1779,16 +2092,19 @@
 		(begin
 			(p:advance)
 			(define sbt (p:basetype p:INT))
+			(set! p:fndecl p:fnbase)
 			(p:statics sbt p:bq)
 			(list))
 	(if (= (p:kind) 'Extern)
 		(begin
 			(p:advance)
 			(define ebt (p:basetype p:INT))
+			(set! p:fndecl p:fnbase)
 			(p:blockexterns ebt p:bq)
 			(list))
 	(begin
 		(define bt (p:basetype p:INT))
+		(set! p:fndecl p:fnbase)
 		(next p:localline/2 bt p:bq (list)))))))
 ;; ---- declarations of globals inside a block ----
 ;;
@@ -1808,8 +2124,10 @@
 	(if (= (p:kind) 'Semi)
 		(begin (p:advance) (p:reverse acc))
 	(begin
+		(set! p:fnbase p:fndecl)
 		(define ty0 (p:stars bt bq))
 		(p:unparen)
+		(p:fnsplice)
 		(if (if (= (p:kind) 'Id) (= (head (head (tail p:toks))) 'Lparen) false)
 			(next p:localproto ty0 bt bq acc)
 			(next p:localline/3 ty0 bt bq acc))))))
@@ -1930,8 +2248,10 @@
 ;; TOP node
 (define p:declarator (lambda (bt bq attr)
 	(begin
+		(set! p:fnbase p:fndecl)
 		(define ty (p:stars bt bq))
 		(define q p:sq)
+		(p:fnsplice)
 		(if (p:fnptr?)
 			(begin
 				(define fp (p:fnptrdecl))
@@ -1992,6 +2312,7 @@
 			;; "int f(), g;" keeps working. The masks, when there are
 			;; any, follow.
 			(begin
+				(if (= 8 (bit:and attr 8)) (set! p:staticfns (p:cons n p:staticfns)) nil)
 				(define pq (p:pquals ps (list)))
 				(define pn (list 'proto ty n (p:ptypes ps (list)) va (+ a2 16)))
 				(if (if (= rq 0) (p:allzero? pq) false) pn
@@ -2018,9 +2339,20 @@
 				;; compound literals' hidden locals go with the others, and
 				;; keep the function from the inliner (attribute 128)
 				(define ls2 (if (empty? p:hiddens) ls (+ ls (p:reverse p:hiddens))))
-				(define a3 (if (empty? p:hiddens) a2 (bit:or a2 128)))
+				(define a2d (p:deflinkage n a2))
+				(define a3 (if (empty? p:hiddens) a2d (bit:or a2d 128)))
 				(set! p:hiddens (list))
 			(p:qnode (list 'func ty n ps va a3 ls2 body) rq))))))
+;; a function definition's linkage, as C has it: `extern` on a definition
+;; changes nothing (chocolate-blood's a_asm.c writes `extern void f (...)
+;; { ... }`), and a function declared static before is static, its
+;; definition saying so or not (Blood's `static void MoveToCeil (...);`,
+;; then `void MoveToCeil (...) { ... }`, in two units)
+(define p:staticfns nil)
+(define p:deflinkage (lambda (n a)
+	(begin
+		(define a1 (if (= 16 (bit:and a 16)) (- a 16) a))
+		(if (p:member? n p:staticfns) (bit:or a1 8) a1))))
 (define p:ptypes (lambda (ps acc)
 	(if (empty? ps) (p:reverse acc)
 	(next p:ptypes (tail ps) (p:cons (head (head ps)) acc)))))
@@ -2072,7 +2404,12 @@
 			(set! p:sconsts (p:cons
 				(list n (p:convval (p:second init) ty) (p:promote ty)) p:sconsts))
 			nil)
-		(set! p:gvars (p:cons (list n ty2 fsize) p:gvars))
+		;; `extern T a[];` in a block, after the unit defined a (Shadow
+		;; Warrior's weapon.c): a is as big as before, for sizeof
+		(define prev (p:assoc n p:gvars))
+		(if (if (= fsize 0) (if prev (if (= (p:third prev) nil) false (> (p:third prev) 0)) false) false)
+			nil
+			(set! p:gvars (p:cons (list n ty2 fsize) p:gvars)))
 		(p:qnode (list 'global ty2 n fsize a2 init)
 			(if (= size nil) q (bit:shl q 2))))))
 
@@ -2224,7 +2561,25 @@
 		(p:advance)
 		(define bt (p:basetype nil))
 		(if (= bt nil) (p:die "typedef needs a type") nil)
-		(define ty0 (p:stars bt p:bq))
+		(define bq p:bq)
+		(set! p:fndecl p:fnbase)
+		(define node (p:typedef1 bt bq))
+		;; typedef T A, *B; (Shadow Warrior's mytypes.h): more names, each
+		;; the base type with its own stars and size, as in any declaration.
+		;; The first one's node stands for them all: gen has no use for it.
+		(p:typedefmore bt bq)
+		(p:expect 'Semi "semicolon after typedef")
+		node)))
+(define p:typedefmore (lambda (bt bq)
+	(if (= (p:kind) 'Comma)
+		(begin (p:advance) (p:typedef1 bt bq) (next p:typedefmore bt bq))
+		nil)))
+;; one typedef name of base type BT (qualifiers BQ): it is registered,
+;; and its node returned
+(define p:typedef1 (lambda (bt bq)
+	(begin
+		(set! p:fnbase p:fndecl)
+		(define ty0 (p:stars bt bq))
 		(define fp (if (p:fnptr?) (p:fnptrdecl) false))
 		(define ty (if fp p:fnty ty0))
 		(define q (if fp 0 p:sq))
@@ -2232,6 +2587,14 @@
 			(if (= (p:kind) 'Id) nil (p:die "typedef needs a name")))
 		(define n (if fp (head fp) (p:value)))
 		(if fp nil (p:advance))
+		;; typedef T NAME(params): a function type, its parameter list
+		;; kept for the declarations of it (p:fntds); typedef F NAME, F
+		;; one, is another name for it
+		(if (if fp false (= (p:kind) 'Lparen))
+			(set! p:fntds (p:cons (list n (p:grabparens 0 (list))) p:fntds))
+		(if (if fp false (if p:fnbase (not p:fnstarred) false))
+			(set! p:fntds (p:cons (list n p:fnbase) p:fntds))
+			nil))
 		;; typedef T NAME[N] (ports-feasibility §8 step 6): an array type
 		;; is a row (M9), N elements of T, which stands for the address of
 		;; its first element wherever its value is used, as an array does.
@@ -2240,7 +2603,6 @@
 		(if (= asz 0) (p:die "typedef of an array needs its size") nil)
 		(define ty2 (if (= asz nil) ty (p:rowtype (p:elemty ty) asz)))
 		(define q2 (if (= asz nil) q 0))
-		(p:expect 'Semi "semicolon after typedef")
 		(set! p:typedefs (p:cons (list n ty2 q2) p:typedefs))
 		(p:qnode (list 'typedefd n ty2) q2))))
 
@@ -2256,14 +2618,17 @@
 		(if (= (p:kind) 'Enum)
 			(begin
 				(define ed (p:enumdecl))
-				;; any declarators after the enum share INT base type
-				(next p:top (p:declarators p:INT 0 attr (p:cons ed acc))))
+				(set! p:fndecl false)
+				;; any declarators after the enum share INT base type, or
+				;; under -fshort-enums the enum's own
+				(next p:top (p:declarators (if p:shortenums p:enumty p:INT) 0 attr (p:cons ed acc))))
 		(if (= (p:kind) 'Typedef)
 			(begin
 				(define td (p:typedefdecl))
 				(next p:top (p:cons td (p:drain acc))))
 		(begin
 			(define bt (p:basetype p:INT))
+			(set! p:fndecl p:fnbase)
 			(next p:top (p:hoist (p:declarators bt p:bq attr (p:drain acc))))))))))))
 
 ;; ---- what c4 has no use for (M7b) ----
@@ -2585,7 +2950,7 @@ static int *__c4ll_neg(int *d, int *a) {
 	(p:die "a long long constant is too wide for an initializer here")))))
 ;; a global, by name: the one being initialized, or one declared before
 (define p:cfgv (lambda (n)
-	(if (if p:curgv (= (head p:curgv) n) false) p:curgv
+	(if (if p:curgv (if (= (head p:curgv) n) true (= (p:srename (head p:curgv)) n)) false) p:curgv
 	(if (p:member? n p:locals) false
 	(p:assoc n p:gvars)))))
 ;; a name's value: a static const's, or an array's address. A name that
@@ -2613,6 +2978,7 @@ static int *__c4ll_neg(int *d, int *a) {
 				(define b (if (= h 'member) (p:cflv (p:second x)) (p:cfold (p:second x))))
 				(if (if (= (head b) 'adr) (p:ptrty? (index b 3)) false) nil (p:cfdie))
 				(define r (p:smember (- (index b 3) p:PTR) (p:third x)))
+				(if (> (length r) 5) (p:die "the address of a bit-field") nil)
 				(list 'adr (p:second b) (+ (p:third b) (p:second r))
 					(if (p:arrmem? r) (p:third r) (+ (p:third r) p:PTR))))
 		(if (= h 'deref) (p:cfold (p:second x))
@@ -3595,6 +3961,8 @@ static int __c4fp_hw() {
 	(begin
 		(set! p:toks (p:untag (p:withll (p:withfp tokens)) (list)))
 		(set! p:enums (list))
+		(set! p:enumtags (list))
+		(set! p:staticfns (list))
 		(set! p:sconsts (list))
 		(set! p:locals (list))
 		(set! p:structs (list))

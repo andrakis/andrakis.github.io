@@ -32,7 +32,10 @@
 
 // the largest screen the kit lays out for (arrays sized by it), a path,
 // and the window chrome's measures, which every look shares
-enum { WK_MAX_W = 1280, WK_MAX_H = 1024, WK_PATH = 256, WK_NAME = 64 };
+// WK_MAX_W x WK_MAX_H: the largest screen the kit lays itself out on, the
+// largest of c4pc's modes (pc/screen.c MODES); a larger display is used
+// only that far
+enum { WK_MAX_W = 2560, WK_MAX_H = 1600, WK_PATH = 256, WK_NAME = 64 };
 enum { BORDER = 4, TITLE_H = 18, MENU_H = 20 };
 
 // ---- what the kit and its windows share -----------------------------------
@@ -49,6 +52,8 @@ struct wk_env {
     int desk, face, light, shadow;    // the scheme's colours (Settings)
     int title, title2, ititle, ititle2, sel;
     int fsans, fbold, fsize;          // the interface's font (wk_font_use): F_SANS's, F_BOLD's, a size step
+    int text, field;                  // the scheme's text, and what text is written on (fields, lists):
+                                      // black and white but in a dark scheme (last: grin's table)
 };
 // A grin application (compiled with -D WK_IMPORT, src/grin/import.c) has
 // no wk of its own: it reads grin's, through the pointer grin publishes
@@ -60,9 +65,13 @@ extern struct wk_env *wk_import_env;
 extern struct wk_env wk;
 #endif
 
-// colours: these never change...
-enum { C_DARK = 0x000000, C_WHITE = 0xffffff, C_GREEN = 0x00ff00 };
-// ... and these are the scheme's
+// colours: this never changes...
+enum { C_GREEN = 0x00ff00 };
+// ... and these are the scheme's: C_DARK is text (and lines drawn as text
+// is), C_WHITE what text is written on and the selection's text -- black
+// and white, but the other way about in a dark scheme (Hypervisor's)
+#define C_DARK    (wk.text)
+#define C_WHITE   (wk.field)
 #define C_DESK    (wk.desk)
 #define C_FACE    (wk.face)
 #define C_LIGHT   (wk.light)
@@ -109,7 +118,8 @@ enum { PTR_ARROW = 0, PTR_TEXT = 1, PTR_RESIZE = 2, PTR_LOCK = 8, PTR_COLS = 9 }
 // the C4IX desktop's window kinds
 enum { ICON_TERM = 1, ICON_INFO = 2, ICON_FILES = 3, ICON_TASKS = 4, ICON_NOTE = 5,
        ICON_CALC = 6, ICON_MSG = 7, ICON_INPUT = 8, ICON_EDIT = 9, ICON_SETTINGS = 10,
-       ICON_CLOCK = 11, ICON_FILEBOX = 12 };          // (the dialogs are drawn with none)
+       ICON_CLOCK = 11, ICON_FILEBOX = 12,            // (the dialogs are drawn with none)
+       ICON_VMS = 13 };                               // Machines (c4pc's hypervisor)
 
 // ---- classes ----------------------------------------------------------------
 //
@@ -191,6 +201,14 @@ void  wk_filebox(int owner, int dialog, int save, char *pattern, char *buf, int 
 // kit's own memory, so a paste after the copier has gone still has it
 int   wk_clip_set(char *s, int n);    // 1 if it took it
 char *wk_clip_get(int *n);
+// the host's clipboard (VMware's, through c4pc: the desktop's shell.c):
+// push, what was copied here; pull, the host's text into *S and *N when
+// it changed since (1; 0 when it did not), taken on the next paste here
+struct wk_clip_host {
+    int (*push)(char *s, int n);
+    int (*pull)(char **s, int *n);
+};
+extern struct wk_clip_host wk_clip_host;
 
 // ---- drawing (draw.c), only inside draw(): client-relative and clipped -----
 void d_rect(int x, int y, int w, int h, int rgb);
@@ -239,6 +257,24 @@ int  ui_key_cut(int code, int ch, int mods);
 int  ui_key_paste(int code, int ch, int mods);
 int  ui_field_hit(int px, int x, int w, char *text, int caret);   // the caret for a click
 void ui_check(int x, int y, char *label, int on);  // a check box and its label
+// A dropdown (ui.c): a box with the chosen item and an arrow; pressed, its
+// list opens below it, drawn by ui_drop_list after the rest of the window
+// so that it is over it. ui_drop_mouse takes every press and move while
+// one is open: 0 not the drop's, 1 the drop's, 2 the drop's and its choice
+// changed (d->sel). ui_drop_key: Up, Down, Enter, Esc on a focused one.
+// up: its list opens above the box (one near the window's foot)
+struct ui_drop { int open, sel, n, hover; char **items; int up; };
+void ui_drop(int x, int y, int w, struct ui_drop *d);
+void ui_drop_list(int x, int y, int w, struct ui_drop *d);
+int  ui_drop_mouse(int ev, int px, int py, int x, int y, int w, struct ui_drop *d);
+int  ui_drop_key(struct ui_drop *d, int code);
+// A field that checks what is typed (ui.c): ui_field_bad edges a field drawn
+// with ui_field in red, for a value the window will not take; a number's
+// field takes digits alone (ui_numfield_key) and ui_num_ok says whether its
+// text is a number from LO to HI
+void ui_field_bad(int x, int y, int w);
+int  ui_numfield_key(char *text, int max, int *caret, int code, int ch, int mods);
+int  ui_num_ok(char *text, int lo, int hi);
 // a splitter: the bar between two panes side by side, dragged across
 void ui_splitter(int x, int y, int w, int h);
 int  ui_split_click(int px, int py, int x, int y, int w, int h, int pos);   // 1: pressed, a drag from POS begun
@@ -295,6 +331,7 @@ struct wk_shell {
     int  (*pointer)(int x, int y);    // PTR_* there, or -1 for the kit's
     void (*answer)(int dialog, int result);                 // a dialog with no owner
     void (*resized)();                // the screen changed size: set the area, relayout
+    int  (*keyup)(int code, int ch, int mods);              // a key let go, before the focused window: 1 took it
 };
 
 void wk_init(struct wk_shell *s);     // after gui_attach: the screen's size from the display

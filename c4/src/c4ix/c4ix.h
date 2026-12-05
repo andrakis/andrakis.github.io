@@ -37,9 +37,13 @@ enum { C4IX_IMG_CODE = 0x1f0, C4IX_IMG_DATA = 0x1f4, C4IX_IMG_BSS = 0x1f8, C4IX_
 enum { C4IX_DISK_DRIVE = 0x13c, C4IX_DISK_COUNT = 0x188, C4IX_DISK_RO = 0x18c,
        C4IX_MBOX_BASE = 0x1b4, C4IX_MBOX_LEN = 0x1b8,
        C4IX_GUI_CAPS = 0x400, C4IX_GUI_W = 0x404, C4IX_GUI_H = 0x408,
+       // its screens (sys.c, "The display"): the one shown, one forgotten, Alt+Tab
+       C4IX_GUI_SCREEN = 0x444, C4IX_GUI_SCRDROP = 0x448, C4IX_GUI_SWITCH = 0x44c, C4IX_GUI_CAP_SCREENS = 16,
        C4IX_I_PIT = 0x800, C4IX_I_MBOX = 0x2000, C4IX_I_SND = 0x8000, C4IX_I_FPU = 0x10000, C4IX_I_DRV = 0x40000 };
 // The sound card's RESET (libjs/snd-device.js): every voice and the OPL quiet
 enum { C4IX_SND_RESET = 0x4b8 };
+// ... and its master volume, bit 8 mute (sys.c: quiet while a game is parked)
+enum { C4IX_SND_MASTER = 0x4bc, C4IX_SND_MUTE = 256 };
 // The heap's extent and use (c4bb's HEAP_BASE and HEAP_END, libjs's
 // HEAP_USED, src/c4bb/sim/devices.js), for the CPU snapshot.
 enum { C4IX_HEAP_BASE = 0x144, C4IX_HEAP_END = 0x148, C4IX_HEAP_USED = 0x1c0, C4IX_I_C4MJS = 8 };
@@ -81,6 +85,7 @@ enum {
     C4IX_OP_OPEN = 30, C4IX_OP_READ = 31, C4IX_OP_CLOS = 32,
     C4IX_OP_PRTF = 33, C4IX_OP_MALC = 34, C4IX_OP_FREE = 35,
     C4IX_OP_EXIT = 38, C4IX_OP_PUTC = 39, C4IX_OP_PUTS = 40,
+    C4IX_OP_RALC = 41,
     // ITH would take the machine's trap handler, the kernel's: refused
     C4IX_OP_ITH = 44,
     // USLP sleeps the whole machine, so a task gets a sleep of its own
@@ -114,6 +119,8 @@ enum {
     SYS_FSTAT = 236, SYS_LINK = 237, SYS_FTRUNCATE = 238, SYS_ENVIRON = 239,
     // libjs's display, taken and given back (sys.c, "The display")
     SYS_DISPLAY = 240,
+    // a thread of the task's: made, ended, named (task.c task_thread, docs/c4ix-threads.md)
+    SYS_THREAD = 241,
     // the CPUs a task may run on (sched.c, sched_affinity)
     SYS_AFFINITY = 242,
     // a task's priority (sched.c, sched_nice)
@@ -125,10 +132,79 @@ enum {
     SYS_RELAZY = 246,
     // a descriptor given to a task this one started (sys.c, sys_fdgive)
     SYS_FDGIVE = 247,
-    SYS_TOP = 248          // one past the last: sched_trap's range check
+    // disks (vfs.c, ext2.c; docs/c4ix-ext2.md): mount and unmount an ext2
+    // filesystem, make one, its counts, every change written, a mode
+    SYS_MOUNT = 248, SYS_UMOUNT = 249, SYS_MKFS = 250, SYS_STATFS = 251, SYS_SYNC = 252,
+    SYS_CHMOD = 253,
+    // the machine off, or restarted (sched.c, sched_halt; shutdown.c)
+    SYS_SHUTDOWN = 254,
+    // sectors of a disk or partition read or written (blk.c, blk_user):
+    // the device, + 256 to write, + 65536 * (the count - 1: to 256); the
+    // first sector; a buffer of the count * 512 bytes
+    SYS_BLKIO = 255,
+    // a position past 2 GB (C4IX_LFS): the descriptor, two words (the
+    // offset's low 32 bits, then its high), whence; the new position
+    // written back into the two. 0, or -1
+    SYS_LSEEK64 = 256,
+    // fd, block, out[3]: where a file on a disk keeps its BLOCKth block --
+    // out[0] the disk (hdN), out[1] its first sector there, out[2] sectors
+    // a block -- 1, 0 for a hole, -1 if not a disk's file (the hypervisor's
+    // `vm`: a guest's disk image read and written where it lies)
+    SYS_FMAP = 257,
+    // the network (net.c, docs/c4pc-network.md): a socket's fd (args[0] 1
+    // UDP, 2 ICMP echo, 3 TCP; args[1] C4IX_O_NONBLOCK, Linux's
+    // SOCK_NONBLOCK); its port or ident (0: one chosen); a datagram out
+    // ({buf, len, ip, port} at args[1]); the next in ({buf, len, ip, port,
+    // deadline} at args[1]: the deadline the machine's ms, 0 none, -1 do
+    // not wait; -2 when it passed); the card's counts (op 0), its address
+    // (1), a machine's address by its name (2), the sockets (3). TCP (args[0]
+    // the fd): a connection to args[1]:args[2] (0, -1, NET_REFUSED,
+    // NET_TIMEDOUT; on a socket that does not wait, NET_INPROGRESS while
+    // the handshake goes on, asked again once poll says POLL_OUT or
+    // POLL_ERR); listening, a backlog of args[1]; the next connection's
+    // fd ({ip, port} its peer at args[1], if not 0); no more to send (the FIN)
+    SYS_SOCKET = 258, SYS_BIND = 259, SYS_SENDTO = 260, SYS_RECVFROM = 261, SYS_NETCTL = 262,
+    SYS_CONNECT = 263, SYS_LISTEN = 264, SYS_ACCEPT = 265, SYS_SHUTSOCK = 266,
+    // poll (sys.c): args[1] {fd, events, revents} at args[0], each's
+    // revents filled in: how many have some, 0 when args[2] ms passed
+    // first (-1: no limit, 0: do not wait); -1 a bad list
+    SYS_POLL = 267,
+    // wait while a word holds a value, and wake those waiting on it
+    // (sys.c sys_futex, docs/c4ix-threads.md)
+    SYS_FUTEX = 268,
+    // fcntl's few (sys.c), Linux's numbers: args[1] F_GETFL 3, F_SETFL 4
+    // (O_NONBLOCK and O_APPEND, on the description), F_GETFD 1, F_SETFD 2
+    // (FD_CLOEXEC 1: SYS_CLOEXEC's byte), F_DUPFD 0 (the lowest free fd
+    // from args[2])
+    SYS_FCNTL = 269,
+    // a socket's addresses and state (net.c net_sockinfo, BSD's
+    // getsockname, getpeername, SO_TYPE and SO_ERROR): args[1] 0 its own
+    // {ip, port} into args[2], 1 its peer's (-1: none), 2 its kind, 3 what
+    // a connect has come to so far
+    SYS_SOCKINFO = 270,
+    // alarm and setitimer's ITIMER_REAL (sched.c sched_alarm): SIGALRM to
+    // the task args[0] ms from now (0: none, -1: only asked), again every
+    // args[1] ms; {ms left, every} it was before into args[2], if given
+    SYS_ALARM = 271,
+    // readlink: /proc/self/exe and /proc/N/exe say their image's path
+    // (sys.c sys_exe) into args[1], at most args[2] bytes; nothing else
+    // is a link
+    SYS_READLINK = 272,
+    SYS_TOP = 273          // one past the last: sched_trap's range check
 };
+// SYS_POLL's events, Linux's numbers; POLL_MAX entries at most
+enum { POLL_IN = 1, POLL_OUT = 4, POLL_ERR = 8, POLL_HUP = 16, POLL_NVAL = 32, POLL_MAX = 64 };
+// Shutdown (sched.c): what the kernel task's end does once every task has
+// gone, 0 the machine off, 1 restarted -- the kernel's exit code is then
+// C4IX_EXIT_REBOOT, which c4pc restarts the PC for (docs/c4pc.md) -- and
+// when it began (the machine's ms), 0 while it has not.
+enum { C4IX_EXIT_REBOOT = 82 };
+extern int sched_halt_how;
+extern int sched_halting;
+int sched_halt(int how, char *why);
 // SYS_DISPLAY's operations, and TAKE's flag (include/display.h)
-enum { DISP_TAKE = 0, DISP_STATE = 1, DISP_YIELD = 2, DISP_GIVE = 3, DISP_PIN = 4, DISP_YIELDS = 1 };
+enum { DISP_TAKE = 0, DISP_STATE = 1, DISP_YIELD = 2, DISP_GIVE = 3, DISP_PIN = 4, DISP_PARKED = 5,
+       DISP_RESUME = 6, DISP_YIELDS = 1 };
 // What SYS_STAT and SYS_FSTAT write, a word each, as many as the caller
 // asks for: SYS_STAT's callers from before M7c ask for none, which is
 // the first four.
@@ -137,10 +213,14 @@ enum {
     ST_SIZE = 1, ST_PROG = 2, ST_MTIME = 3,
     ST_INO = 4,            // the vnode's number: two names of one file share it
     ST_NLINK = 5,          // its names (SYS_LINK)
-    ST_MODE = 6,           // made up: 0755 for directories and programs, 0644 for the rest
+    ST_MODE = 6,           // a disk's file's own (ext2), or chmod's; else made up: 0755 directories and programs, 0644 the rest
     ST_DEV = 7,            // 1 for the RAM filesystem, 2 for a host file, 0 for the console or a pipe,
-                           // 3 for a directory whose entries are still the host's (vfs.c, vfs_lazydir)
-    ST_WORDS = 8
+                           // 3 for a directory whose entries are still the host's (vfs.c, vfs_lazydir),
+                           // 4 for a file or directory on a disk (ext2.c)
+    // the size whole, in two words of 32 bits, low then high: a disk's
+    // file past 2 GB (C4IX_LFS); ask for ST_WORDS to have them
+    ST_SIZE_LO = 8, ST_SIZE_HI = 9,
+    ST_WORDS = 10
 };
 // SYS_WAITPID: options, and the two words it writes (exit code, signal)
 enum { C4IX_WNOHANG = 1 };
@@ -171,6 +251,8 @@ int  sys_getcwd(char *buf, int len);
 int  sys_readdir(char *path, int index, char *name);  // <0 end, else isdir
 void sys_pmviolation(int op, int *sp, int *returnpc, int *a);
 void sys_display_drop(int id);
+void sys_display_tick();               // each ms, while disp_armed (sched_tick): Alt+Tab
+extern int disp_armed;
 
 // Set when a syscall could not complete because the calling task had
 // to block. The trap handler rewinds the saved pc by one word so the
@@ -195,7 +277,9 @@ extern int sys_restart;
 // read: /proc/uptime (vfs.c, vfs_proc).
 enum {
     VN_CONSOLE = 1, VN_RAMFILE = 2, VN_HOSTFILE = 3, VN_PIPE = 4,
-    VN_DIR = 5, VN_LINK = 6, VN_PROC = 7
+    VN_DIR = 5, VN_LINK = 6, VN_PROC = 7,
+    VN_SOCK = 8,               // a socket (net.c): host is its slot there
+    VN_NULL = 9                // /dev/null: reads end at once, writes go nowhere
 };
 // 64: the root archive carries the repo's own tree, whose longest file
 // name is 26 characters (24 truncated them). Userland buffers that
@@ -216,11 +300,35 @@ enum {
     C4IX_O_APPEND = 4096, C4IX_O_EXCL = 8192
 };
 
+// File positions and sizes (docs/c4ix-lfs.md): 64 bits where C4IX_LFS is
+// defined, the word where it is not. Where the word is 64 bits (the
+// native c4m build) long long IS the word, and the Makefile defines it
+// there for nothing; on a 32-bit build (libjs, c4pc) a long long is two
+// words and a helper call an operation, so the default there is the
+// word: files to 2 GB, and a disk's bigger one is 2 GB less a byte.
+// C4IX_WORD8 says the word is 64 bits (b4ke's $(WORD), src/c4ix/BUILD.B4K):
+// then it is on, as the Makefile has it, so that C4IX rebuilding itself on
+// the 64-bit word makes the kernel make made (docs/c4pc-64.md).
+#ifdef C4IX_WORD8
+#ifndef C4IX_LFS
+#define C4IX_LFS 1
+#endif
+#endif
+#ifdef C4IX_LFS
+#define c4off long long
+#else
+#define c4off int
+#endif
+// a position as a word, where a word holds it: 2 GB less a byte at most
+// on a 32-bit build (stat's ST_SIZE, a RAM file's size)
+#define C4OFF_WORD(v) ((sizeof(int) == 4 && (v) > 0x7FFFFFFF) ? 0x7FFFFFFF : (int)(v))
+
 struct vnode {
     int type;                  // VN_*
     int refs;                  // open descriptions pointing here
     char *data;                // RAMFILE/PIPE storage
     int size;                  // bytes of data valid
+    c4off e2size;              // a disk's file's whole size (ext2): size is what a word holds of it
     int cap;                   // bytes allocated
     int rpos;                  // PIPE: read cursor into data
     int host;                  // HOSTFILE: the host descriptor
@@ -263,12 +371,21 @@ struct vnode {
     struct vnode *links;
     struct vnode *lnext;
     int nlinks;
+    // On a disk (ext2.c; docs/c4ix-ext2.md 3): its filesystem and inode.
+    // A directory not yet listed from its entries (e2unlisted) is listed
+    // when it is first looked in; a file is lazy until read, as a host's
+    // is, and written back when its last writer closes it (e2dirty).
+    struct e2fs *e2;
+    int e2ino, e2unlisted, e2dirty;
+    // Its mode's permission bits, with 4096 set where it has one of its
+    // own (a disk's, or chmod's); 0: the default, which stat makes up
+    int mode;
 };
 
 struct file {
     struct vnode *vn;
     int flags;
-    int pos;                   // seek position (shared across dup2)
+    c4off pos;                 // seek position (shared across dup2): 64 bits with C4IX_LFS
     int refs;                  // fds pointing at this description
 };
 
@@ -276,6 +393,7 @@ void         vfs_init();
 // Names are resolved a component at a time from CWD (or from the
 // root when the path starts with '/'), which is what makes "." and
 // ".." mean anything and what a flat namespace could never support.
+#define VN_END(vn) (((vn)->lazy && (vn)->e2) ? (vn)->e2size : (c4off)(vn)->size)
 struct vnode *vfs_lookup(char *path);
 struct vnode *vfs_ramfile(char *path);   // find or create the file
 struct vnode *vfs_mkdir(char *path);
@@ -290,7 +408,7 @@ int          vfs_lazyfile(char *path, char *host, int size);
 int          vfs_relazy(char *path, char *host, int stamp);
 void         mmu_counts(int *c);   // /proc/meminfo's, ten: user frames, swap, the heap's biggest block (mmu.c)
 int          vfs_fill(struct vnode *vn);         // read a lazy file's bytes in; 1 if it has them
-int          vfs_pread(struct vnode *vn, char *buf, int pos, int len);   // a RAM file's bytes at POS, wherever they are
+int          vfs_pread(struct vnode *vn, char *buf, c4off pos, int len);   // a RAM file's bytes at POS, wherever they are
 extern int   vfs_spans;                          // the host reads a span of a file: "NAME@OFF+LEN"
 // Memory for the kernel: malloc, and when it has none, files' cached
 // bytes dropped (vfs_reclaim) until it has. vfs_trim drops them while
@@ -321,7 +439,22 @@ struct vnode *vfs_pipe();
 struct vnode *vn_hostfile(int host);
 int          vfs_read(struct file *f, char *buf, int len);
 int          vfs_write(struct file *f, char *buf, int len);
+// A file on a disk (an ext2 one): its writes may go to the disk; and
+// those writes' metadata not committed while this is set (sys.c's steps
+// of one write but the last), then committed
+int          vfs_on_disk(struct file *f);
+// A file whose reads go to a device: a lazy one, still on a disk or a drive
+int          vfs_from_device(struct file *f);
+// ... a disk's file still on the disk, too big to be kept once read: its
+// next run read into a kernel buffer, or started there (ext2_aread: *SLOT)
+int          vfs_aread_ok(struct file *f);
+int          vfs_aread(struct file *f, char *buf, int len, int *slot);
+// a task's chain of steps (sys.c) let go of: its commands waited for
+void         sys_steps_end(struct task *t);
+extern int   vfs_nocommit;
+void         vfs_commit_file(struct file *f);
 int          vfs_readable(struct vnode *vn, int pos);  // 1 = read won't block
+int          vfs_pollev(struct file *f);   // POLL_* true of it (SYS_POLL)
 void         vfs_dump(char *name);       // kernel-side: print a RAM file
 int          vfs_size(char *name);       // bytes stored, -1 if absent
 
@@ -341,6 +474,105 @@ int   host_detect();
 int   host_info();
 int   task_info();   // host_info() as a task sees it: plus C4I_TRAPH
 int   host_has(int bit);
+
+// ---- disks (docs/c4ix-ext2.md) ----
+// The block devices: libjs/blk.js and c4pc's, the window at 0x540 (blk.c)
+enum { C4IX_I_BLK = 0x200000 };
+// ---- the network (net.c, docs/c4pc-network.md): c4pc's c4net card ----
+enum { C4IX_I_NET = 0x1000000, NET_AGAIN = -3, NET_TIMEDOUT = -2, NET_REFUSED = -4, NET_INPROGRESS = -5, NET_RESET = -6 };
+extern int net_up;
+extern int net_ms;
+extern int net_tcp;                    // TCP sockets in use: net_tick runs for their timers
+void net_init();
+void net_tick(int now);                // each ms, from the scheduler's trap
+int  net_socket(int kind);             // a slot, or -1
+void net_close(int s);
+int  net_readable(int s);
+int  net_bind(int s, int port);
+int  net_sendto(int s, int *w);
+int  net_recvfrom(int s, int *w);      // NET_AGAIN: none yet
+int  net_read(int s, char *buf, int len);
+int  net_write(int s, char *buf, int len);   // TCP: NET_AGAIN while the send ring is full
+int  net_avail(int s);
+int  net_pollev(int s);                // POLL_* true of it: SYS_POLL
+int  net_room(int s);                  // TCP: bytes its send ring has room for
+int  net_connect(int s, int ip, int port);   // NET_AGAIN while the handshake goes on
+int  net_listen(int s, int backlog);
+int  net_accept(int s, int *w);              // a slot; NET_AGAIN none yet
+int  net_shutdown(int s);
+int  net_sockinfo(int s, int op, int *out);  // SYS_SOCKINFO
+int  net_ctl(int op, int a, int b);
+void sched_netgen();                   // a socket's state changed: SYS_EVWAIT's pipes looked at again
+struct vnode *vfs_socket(int s);
+// A device: a disk (0 to 7: hd0 ... hd7) or a partition of one (8 + 4 * D
+// + P - 1: hdDpP, its MBR's primary P), numbered from its own first sector
+int  blk_count();                     // the disks
+int  blk_valid(int dev);
+int  blk_disk(int dev);               // the disk it is, or is on; -1 if none
+int  blk_part(int disk, int p);       // partition P (1 to 4) of DISK's number
+int  blk_sectors(int dev);
+int  blk_start(int dev);              // a partition's first sector on its disk
+int  blk_type(int dev);               // a partition's MBR type
+int  blk_flags(int dev);              // 1 read-only, 2 removable
+int  blk_read(int dev, int lba, int n, char *buf);    // 0, or -1
+int  blk_write(int dev, int lba, int n, char *buf);
+int  blk_flush(int dev);
+int  blk_user(int dev, int lba, int count, char *buf, int write);   // SYS_BLKIO
+// Commands that do not wait (c4pc): whether the machine has them; one
+// started in a slot for the running task (it holding at most MAX): the
+// slot, or -1 (then do it the plain way); a slot's: 0 busy, 1 done, -1
+// failed, the slot freed when it is not busy (WAIT: until then); and task
+// T's: the done ones freed, how many are busy still
+int  blk_async();
+int  blk_astart(int dev, int lba, int n, char *buf, int write, int max);
+int  blk_adone(int slot, int wait);
+int  blk_aheld(int t, int wait, int *failed);
+char *blk_name(int dev, char *out);   // hd0, hd0p1
+char *blk_nm(int dev);                // ... in a buffer of its own
+int  blk_parse(char *name);           // hd0, hd0p1: the number, or -1
+void blk_banner();
+// ext2, on one (ext2.c). Inodes by number; names one component
+struct e2fs;
+struct e2fs *ext2_mount(int dev, int ro);
+int  ext2_umount(struct e2fs *fs);
+int  ext2_sync(struct e2fs *fs);
+int  ext2_commit(struct e2fs *fs);    // the superblock, where its counts changed
+int  ext2_mkfs(int dev, int bsize, char *label);
+int  ext2_read(struct e2fs *fs, int ino, char *buf, c4off pos, int len);
+// the next run of the file's at POS (to 128 KB) into the kernel's BUF, or
+// started there as a command that does not wait (*SLOT, else -1): the count
+int ext2_aread(struct e2fs *fs, int ino, char *buf, c4off pos, int len, int *slot);
+extern int ext2_awrite;      // ext2_pwrite's runs as commands that do not wait (a write's steps)
+c4off ext2_size(struct e2fs *fs, int ino);   // a file's whole size: past 4 GB with C4IX_LFS
+int  ext2_pwrite(struct e2fs *fs, int ino, char *buf, c4off pos, int len);   // LEN bytes at POS, on the disk
+int  ext2_write(struct e2fs *fs, int ino, char *buf, int len);      // the whole file
+int  ext2_room(struct e2fs *fs, int ino, int bytes);   // 1 if the disk has the blocks for INO to be BYTES long
+int  ext2_dir_next(struct e2fs *fs, int dir, int *pos, char *name, int *ino, int *isdir);
+int  ext2_lookup(struct e2fs *fs, int dir, char *name);
+int  ext2_create(struct e2fs *fs, int dir, char *name, int mode);
+int  ext2_mkdir(struct e2fs *fs, int dir, char *name, int mode);
+int  ext2_unlink(struct e2fs *fs, int dir, char *name);
+int  ext2_link(struct e2fs *fs, int dir, char *name, int ino);
+int  ext2_rename(struct e2fs *fs, int olddir, char *oldname, int newdir, char *newname);
+int  ext2_chmod(struct e2fs *fs, int ino, int mode);
+int  ext2_stat(struct e2fs *fs, int ino, int *out);   // mode, size, links, uid, gid, mtime
+void ext2_statfs(struct e2fs *fs, int *out);          // block size, blocks, free, inodes, free, read-only
+char *ext2_label(struct e2fs *fs);
+int  ext2_dev(struct e2fs *fs);
+int  ext2_fmap(struct e2fs *fs, int ino, int lbn, int *spb);   // the fs block of a file's LBNth, 0 a hole
+int  ext2_ro(struct e2fs *fs);
+// the VFS's side (vfs.c)
+int  vfs_mount(int dev, char *path, int ro);
+int  vfs_mount_sub(int dev, char *sub, char *path, int ro);   // SUB, a directory on DEV, at PATH
+// / on a disk (init --root): DEV's ext2 behind the root directory, the
+// RAM's /proc and /tmp kept in front; vfs_rootdev the device, else -1
+int  vfs_mount_root(int dev);
+extern int vfs_rootdev;
+int  vfs_umount(char *path);
+int  vfs_statfs(char *path, int *out);    // ext2_statfs's, and the device; -1 if not on a disk
+int  vfs_sync();
+void vfs_umount_all();                 // at shutdown: every disk written and marked clean
+int  vfs_chmod(char *path, int mode);
 char *host_name();
 
 // ---- console (console.c) ----
@@ -532,7 +764,8 @@ struct task {
     int  ntraps;               // traps taken on its behalf
     // SYS_EVWAIT: what besides the clock ends this task's sleep -- 1, an
     // event in the GUI ring at ev_ring; 2, data or end of file on a pipe
-    // it reads (sched_events)
+    // it reads (sched_events); 4, what it polls for (SYS_POLL: sys.c's
+    // table, sys_pollready)
     int  ev_wait;
     int  ev_ring;
     // The queue it is on (sched.c), which says where its state says it should be
@@ -546,6 +779,9 @@ struct task {
     int  ck_sigpend;           // pending signal count, so the fast path is one test
     int  ck_excl;              // holds the exclusive (preemption-masked) lock
     int  ck_wake;              // TS_SLEEPING: __time() value to wake at
+    int  al_at;                // SYS_ALARM: __time() value of its SIGALRM, 0 none (sched_alarm)
+    int  al_every;             // ... and again every so many ms after, 0 once
+    int  exe;                  // char *: its image's absolute path, the kernel's (sys_abspath), 0 a vfork child's or a thread's
     int  argv_vec;             // char ** owned by this task, 0 if not owned
     int  argv_data;            // char *  backing store for the above
     int  ublocks;              // int * : its SYS_SBRK / malloc blocks (task_ualloc), freed with it
@@ -592,7 +828,29 @@ struct task {
     int  tflags;               // TF_*: what is true of it, kept as it changes
     int  fdtop;                // one past the highest fd it has had: what a walk of fds needs see
     int  evgen;                // SYS_EVWAIT: sched_pipegen when its pipes were last looked at
+    // A read or write of a disk's file served a step a trap (sys.c,
+    // sys_steps): the bytes its steps have moved so far, and where the next
+    // step's buffer starts (a call that is not that one's next step starts afresh)
+    int  stepdone;
+    int  stepnext;
+    // ... a command of the disk's that failed among them (blk_aheld), and a
+    // read's buffer (sys_rsteps: two runs of the file in flight at a time)
+    int  stepfail;
+    char *stepbuf;
+    // Threads (task_thread): a leader's count of its threads not yet freed,
+    // which keeps its memory (task_busy); a thread's word of its own for
+    // libc (SYS_THREAD 4, loader_switch); and a thread ending alone
+    // (its uthread_exit), not taking its group with it
+    int  nthreads;
+    int  tls;
+    int  thread_alone;
+    // SYS_FUTEX: the word it waits on (wait_for FX_WAIT)
+    int  fx_addr;
 };
+// a task's wait_for while it waits on a futex: no task's id
+enum { FX_WAIT = -1000 };
+// the TLS slot (loader.c): the running task's tls, a word user mode reads
+int loader_tls_slot();
 
 // What the hot paths ask of a task, answered from one word, kept where the
 // fields change (TF_SET, TF_CLR) instead of read field by field at each test.
@@ -607,17 +865,21 @@ enum {
     TF_HELD = 32,              // held (mmu.c)
     TF_NOPAGE = 64,            // TS_ZOMBIE or TS_VFORK: its pages stay
     TF_PINNED = 128,           // cpumask: only some CPUs may run it
-    TF_PINSOFT = 256           // ... CPU 0 by default, not asked for: its children do not inherit it
+    TF_PINSOFT = 256,          // ... CPU 0 by default, not asked for: its children do not inherit it
+    TF_PARKED = 512,           // a game Alt+Tab put in the background: not run (sys.c, "The display")
+    TF_THREAD = 1024           // a thread: vfparent is its group's leader, whose memory and descriptors it uses
 };
 #define TF_SET(t, b) ((t)->tflags = (t)->tflags | (b))
 #define TF_CLR(t, b) ((t)->tflags = (t)->tflags & ~(b))
 #define TF_PUT(t, b, on) ((on) ? TF_SET(t, b) : TF_CLR(t, b))
+// whose descriptors and cwd a task uses: a thread its leader's (task_thread)
+#define FDT(t) (((t)->tflags & TF_THREAD) ? (struct task *)(t)->vfparent : (t))
 // ... ck_sigpend has gone to 0: no signal left, unless it is dying of one
 #define TF_UNSIG(t) ((t)->killsig || (t)->ck_sigpend ? 0 : TF_CLR(t, TF_SIG))
 // May its pages go out? (mmu.c, with the region's own flag)
-#define TF_PAGEOK(t) (((t)->tflags & (TF_USER | TF_VFCHILD | TF_NOPAGE)) == TF_USER)
+#define TF_PAGEOK(t) (((t)->tflags & (TF_USER | TF_VFCHILD | TF_THREAD | TF_NOPAGE)) == TF_USER)
 // May it be held? (mmu.c)
-#define TF_HOLDOK(t) (((t)->tflags & (TF_USER | TF_VFCHILD | TF_GUI | TF_FAV | TF_SIG | TF_HELD)) == TF_USER && ((t)->state == TS_READY || (t)->state == TS_RUNNING))
+#define TF_HOLDOK(t) (((t)->tflags & (TF_USER | TF_VFCHILD | TF_THREAD | TF_GUI | TF_FAV | TF_SIG | TF_HELD)) == TF_USER && ((t)->state == TS_READY || (t)->state == TS_RUNNING))
 
 // What SYS_CPUSTAT copies out (sched_cpustat): a header, then one record
 // per task, all taken in one trap so that every number describes the
@@ -663,6 +925,7 @@ struct task *task_adopt(char *name);
 // ones too), directory, environment and libraries. Its registers are
 // sched_vfork's to set.
 struct task *task_vchild(struct task *p);
+struct task *task_thread(struct task *p, int start, int arg);
 void         task_unlink(struct task *t);
 void         task_release(struct task *t);
 void         task_reap();      // free tasks released while they ran
@@ -691,6 +954,7 @@ void         task_shutdown();
 // or plainly frees a pointer that is not such a block.
 int          task_ualloc(struct task *t, int bytes);
 void         task_ufree(int p);
+int          task_urealloc(struct task *t, int p, int bytes);
 int          task_umem(struct task *t);   // the bytes of its blocks, headers too
 
 // ---- C4KE compatibility (c4ke.c) ----
@@ -758,7 +1022,7 @@ enum {
 // so this is purely how many the export can describe at once.
 enum { CK_TASK_SLOTS = 128 };
 enum { CK_SIG_MAX = 64 };
-enum { CK_SIGINT = 2, CK_SIGKILL = 9, CK_SIGUSR1 = 10, CK_SIGTERM = 15 };
+enum { CK_SIGINT = 2, CK_SIGKILL = 9, CK_SIGUSR1 = 10, CK_SIGALRM = 14, CK_SIGTERM = 15 };
 // The machine's TLEV word (libjs's ROM, at TLEV_ADDR): where a signal
 // handler returns under the MMU, which lets user mode run nothing else
 // of the kernel's
@@ -800,6 +1064,9 @@ void         task_unqueue(struct task *t);        // ... off them all, as it lea
 void         sched_pipewake(struct vnode *vn);    // data or end of file on a pipe: its readers run again
 extern int   sched_rqlost;                        // tasks the watch found off their queues: must stay 0
 int          sched_sleep_due(int *pms);   // earliest sleeper deadline, 0 if none
+int          sched_alarm(struct task *t, int ms, int every, int *old);   // SYS_ALARM
+char        *sys_abspath(char *path);     // a path from the cwd, in the kernel's heap
+char        *sys_exe(char *path);         // /proc/self/exe's and /proc/N/exe's image path, else 0
 void         sched_forge_argv(struct task *t, int argv);  // pre-start argv patch
 void         sched_stop();
 void         sched_yield();
@@ -843,6 +1110,7 @@ struct cpu {
     int slice0;                // acct_in when the running task's slice began
     int reload;                // SYS_EXECVE: resume the running task from its forged frame
     int stale_stack;           // SYS_EXECVE: the old stack, freed at this CPU's next trap
+    struct task *stale_leader; // ... a thread's, in this leader's space, which waits for it (nthreads)
     struct task *prev;         // switched out here; its oncpu is cleared once this CPU is off its stack
     struct task *idle;         // this CPU's idle task
     int bkl_task;              // the running task holds the kernel lock (a kernel task)
@@ -870,6 +1138,7 @@ int klock_drop_slow(int *lk);
 // at the next trap.
 #define sched_reload (cpu_self->reload)
 #define sched_stale_stack (cpu_self->stale_stack)
+#define sched_stale_leader (cpu_self->stale_leader)
 // The running task, and whether the trap handler is running (no
 // re-entry allowed). Read by every module on every syscall, so they are
 // macros rather than calls: -minline cannot inline across modules.
@@ -881,6 +1150,9 @@ extern struct task *task_reaplist;  // released while running, to be freed (task
 void         task_exit(int code);
 void         task_zombify(struct task *t, int code);  // every death: wakes its waiter
 int          sched_events(struct task *t);  // SYS_EVWAIT: has what it waits for come?
+void         sched_evmark(struct task *t);  // SYS_POLL: T has looked at its fds
+int          sys_pollready(struct task *t, int changed); // SYS_POLL: has what T polls for come? (kernel memory only)
+void         sys_pollgone(struct task *t);  // T's poll ended with it (task.c)
 extern int   sched_nlive;      // tasks still to finish (sched.c)
 extern int   sched_nzombies;
 int          task_wait(struct task *t);
@@ -929,7 +1201,11 @@ enum {
 // Where user addresses start: a user page is mapped at its physical
 // address plus this, and kernel mode reaches it at either (libjs's user
 // window). Memory larger than it keeps the identity map.
-enum { MMU_UWIN_BASE = 0x10000000 };
+enum { MMU_UWIN_BASE = 0x10000000 };   // the window's lowest start
+// The most memory a window fits above (mmu.c mmu_wbase): its end by 2 GB,
+// as addresses are ints, at 32 bits; by 1 GB at 64, where two levels of
+// 512-entry tables reach no further. A sizeof c4lc folds, as MMU_DSHIFT
+#define MMU_UWIN_LAST (0x70000000 - (sizeof(int) >> 3) * 0x40000000)
 // A page table entry's bit the host sets in the kernel's map (UDIR) on a
 // page the kernel or a device has used: it never goes to swap
 enum { PTE_PIN = 0x200 };
@@ -998,6 +1274,7 @@ void umem_share(int p);                // a cached library's code: in every spac
 void mmu_adopt(struct task *t);        // what was made for T is T's
 int  umem_alloc(struct task *t, int n);
 void umem_free(struct task *t, int p);
+int  umem_size(struct task *t, int p);   // what T's block at P holds, or -1
 void umem_free_all(struct task *t, int all);
 int  umem_bytes(struct task *t);
 int  mmu_user_entry(struct task *t);   // a page that runs T's constructors, main and exit

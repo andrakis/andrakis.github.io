@@ -1,0 +1,14 @@
+build-x86.manifest
+build.manifest
+c4dos.dir
+game-x86.manifest
+game.manifest
+gamecontrollerdb.txt
+sdlappicon_build.c
+sdlappicon_game.c
+startgtk_build.glade
+startgtk_build.gresource.xml
+startgtk_build_gresource.c
+startgtk_game.glade
+startgtk_game.gresource.xml
+startgtk_game_gresource.c

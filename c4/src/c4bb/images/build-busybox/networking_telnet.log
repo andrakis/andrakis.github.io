@@ -1,0 +1,4 @@
+;;   tree: folded 87 - inlined 0 - spliced 0 ( 0 with an exit label) - dropped 29 functions
+;; c4opt: 1757 -> 1357 instructions in 4 rounds
+;;   fold 120  mul->shl 0  adj0 2  jmp-next 3  threaded 15  dead 5  tail 3  fused 0
+;; c4lc: third_party/busybox/networking/telnet.c - 41601 bytes - src/c4bb/images/build-busybox/networking_telnet.c4o

@@ -1,0 +1,14 @@
+;;   tree: folded 49 - inlined 0 - spliced 0 ( 0 with an exit label) - dropped 29 functions
+warning: passing argument 1 of strlen discards const qualifier (in function is_suffixed_with)
+warning: passing argument 1 of strlen discards const qualifier (in function is_suffixed_with)
+warning: passing argument 1 of strcmp discards const qualifier (in function is_suffixed_with)
+warning: passing argument 2 of strcmp discards const qualifier (in function is_suffixed_with)
+warning: passing argument 1 of strcmp discards const qualifier (in function index_in_str_array)
+warning: passing argument 2 of strcmp discards const qualifier (in function index_in_str_array)
+warning: passing argument 1 of strlen discards const qualifier (in function index_in_substrings)
+warning: passing argument 1 of strncmp discards const qualifier (in function index_in_substrings)
+warning: passing argument 2 of strncmp discards const qualifier (in function index_in_substrings)
+warning: passing argument 1 of strlen discards const qualifier (in function index_in_substrings)
+;; c4opt: 351 -> 350 instructions in 2 rounds
+;;   fold 0  mul->shl 0  adj0 0  jmp-next 0  threaded 1  dead 1  tail 0  fused 0
+;; c4lc: third_party/busybox/libbb/compare_string_array.c - 28971 bytes - src/c4bb/images/build-busybox/libbb_compare_string_array.c4o

@@ -1,0 +1,4 @@
+;;   tree: folded 50 - inlined 0 - spliced 0 ( 0 with an exit label) - dropped 29 functions
+;; c4opt: 2721 -> 2445 instructions in 2 rounds
+;;   fold 162  mul->shl 0  adj0 0  jmp-next 0  threaded 0  dead 0  tail 0  fused 0
+;; c4lc: third_party/busybox/libbb/human_readable.c - 42650 bytes - src/c4bb/images/build-busybox/libbb_human_readable.c4o

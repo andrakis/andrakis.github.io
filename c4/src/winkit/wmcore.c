@@ -327,7 +327,8 @@ int wk_next_timer() {
 
 // ---- the clipboard ----------------------------------------------------------------
 
-int wk_clip_set(char *s, int n) {
+struct wk_clip_host wk_clip_host;
+static int clip_keep(char *s, int n) {
     char *t;
     if (n < 0) n = 0;
     if (!(t = wk_alloc(n + 1))) return 0;
@@ -337,7 +338,18 @@ int wk_clip_set(char *s, int n) {
     clip_text = t; clip_n = n;
     return 1;
 }
-char *wk_clip_get(int *n) { *n = clip_text ? clip_n : 0; return clip_text ? clip_text : ""; }
+int wk_clip_set(char *s, int n) {
+    if (!clip_keep(s, n)) return 0;
+    if (wk_clip_host.push) wk_clip_host.push(clip_text, clip_n);
+    return 1;
+}
+char *wk_clip_get(int *n) {
+    char *h;
+    int hn;
+    if (wk_clip_host.pull && wk_clip_host.pull(&h, &hn)) clip_keep(h, hn);
+    *n = clip_text ? clip_n : 0;
+    return clip_text ? clip_text : "";
+}
 
 // ---- menus ------------------------------------------------------------------------
 
@@ -675,6 +687,8 @@ void wk_screen(int w, int h) {
 
 void wk_init(struct wk_shell *s) {
     shell = s;
+    // black on white, for a shell that set no scheme (text and field are the scheme's)
+    if (!wk.text && !wk.field) wk.field = 0xffffff;
     if (!next_id) next_id = 1;
     wk.sw = gui_width(); wk.sh = gui_height();
     if (wk.sw <= 0) wk.sw = 640;
@@ -900,6 +914,7 @@ static void key_down(int code, int ch, int mods) {
 // A key let go matters only to a canvas: a game holds keys down.
 static void key_up(int code, int ch, int mods) {
     struct win *f;
+    if (shell && shell->keyup && shell->keyup(code, ch, mods)) return;
     if (!(f = focus())) return;
     if (f->cls->key) f->cls->key(f->id, 0, code, ch, mods);
 }

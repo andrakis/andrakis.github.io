@@ -1,0 +1,642 @@
+/* c4pc.h -- the c4pc machine: libjs's engine (libjs/c4m.js, boot.js,
+ * heap.js, printf.js and c4bb's sim/devices.js, arena.js, loader.js,
+ * fpu.js) in C, for a PC with no operating system under it, and for
+ * Linux, where the same engine runs as c4pc-host so that it can be held
+ * against libjs on the same images (docs/c4pc.md).
+ *
+ * One CPU, no display or sound yet; an MMU when the platform fits one
+ * (mmu.c), as libjs's --mmu does. Every address the guest sees is a byte
+ * offset into one arena, as in libjs, or with the MMU on, user mode's
+ * goes through the guest's page tables to one.
+ *
+ * The platform (pc/pc.c, or host.c on Linux) gives the engine a clock,
+ * a console and somewhere to wait; the engine gives the platform a
+ * machine to run (plat_*, below).
+ */
+#ifndef C4PC_H
+#define C4PC_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+typedef int64_t i64;
+typedef uint32_t u32;
+typedef int32_t i32;
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef int16_t i16;
+
+/* ---- the machine's word (docs/c4pc-64.md) ----
+ * 32 bits, libjs's, as c4pc has always been; or built with C4PC_W64, 64
+ * bits, native c4m's (c4m.c): the 64-bit C4IX's machine. A word is what
+ * an int is to the guest: its registers, the stack's slots, an address.
+ * The arena stays under 4 GB at either size, so an address inside it is a
+ * u32 once it is known to be inside. Device registers stay where they
+ * are and 32 bits wide: a word read of one is its value sign-extended, a
+ * word store keeps the low 32 bits (dev.c, gui.c, snd.c). The MMU (mmu.c)
+ * walks tables of words: 1,024 entries of 4 bytes, or 512 of 8. The games'
+ * accelerators (games/) are the 32-bit machine's only, so far. */
+#ifdef C4PC_W64
+typedef int64_t word;
+typedef uint64_t uword;
+#define WB 8                           /* bytes */
+#define WSH 3                          /* log2 WB */
+#define WBITS 64
+#define C4PC_HAS_MMU 1
+#else
+typedef int32_t word;
+typedef uint32_t uword;
+#define WB 4
+#define WSH 2
+#define WBITS 32
+#define C4PC_HAS_MMU 1
+#endif
+/* a word's bytes, low first, at p */
+static inline word word_le(const uint8_t *p) {
+  uword v = 0;
+  for (int k = 0; k < WB; k++) v |= (uword)p[k] << (8 * k);
+  return (word)v;
+}
+
+/* ---- opcodes (c4m.js OP) ---- */
+enum {
+  OP_LEA, OP_IMM, OP_JMP, OP_JSR, OP_BZ, OP_BNZ, OP_ENT, OP_ADJ,
+  OP_LEV, OP_LI, OP_LC, OP_SI, OP_SC, OP_PSH,
+  OP_OR, OP_XOR, OP_AND, OP_EQ, OP_NE, OP_LT, OP_GT, OP_LE, OP_GE,
+  OP_SHL, OP_SHR, OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MOD,
+  OP_OPEN, OP_READ, OP_CLOS, OP_PRTF, OP_MALC, OP_FREE, OP_MSET, OP_MCMP, OP_EXIT,
+  OP_PUTC, OP_PUTS, OP_RALC, OP_MCPY, OP_STRC, OP_ITH, OP__OPC, OP__BLT, OP__TRP, OP_OPCD,
+  OP__JMP, OP__ADJ, OP_C4CF, OP_C4CY, OP_TIME, OP_SIGH, OP_SIGI, OP_USLP, OP_INFO, OP_OPSL,
+  OP_C4IV, OP_FLT, OP_JSRI, OP_JSRS, OP_JMPA, OP_TLEV, OP_DBG,
+  OP_CPUI, OP_CPUN, OP_CPUS, OP_CPUH, OP_CAS, OP_XCHG, OP_FADD, OP_CWAI, OP_CWAK, OP_IPI,
+  OP_LXI, OP_SXI, OP_TRAW,
+  OP_LDL, OP_LDG, OP_PSHL, OP_PSHG, OP_LEAP, OP_IMMP, OP_LIP, OP_ADDL, OP_STL, OP_POPA, OP_FPU,
+  OP_LH, OP_LHU, OP_SH, OP_LSR, OP_LCU,
+  INS_SIZE
+};
+extern const char OPNAMES[];   /* 5 bytes an opcode, the ROM at 0x200 */
+
+/* ---- the memory map (arena.js) ---- */
+#define TLEV_ADDR     0x10
+#define CPU_HALT_ADDR 0x18
+#define DEV_BASE      0x100
+#define DEV_END       0x200
+#define OPNAMES_ROM   0x200
+#define MEM_BASE      0x1000
+#define ARGS_RESERVE  4096
+#define NULL_GUARD_OP 0x4c554e00
+
+/* ---- why run() stopped (c4m.js STOP). PARK and CPUHALT are SMP's
+ * (smp.c): one CPU waits on a word, or has stopped; SWITCH is the MMU's: the mode changed, and with it
+ * the loop to run (mmu.c run). A host that sees it runs on. ---- */
+enum { STOP_BUDGET, STOP_HALT, STOP_INPUT, STOP_SLEEP, STOP_PARK, STOP_CPUHALT, STOP_SWITCH };
+
+enum { TRAP_ILLOP, TRAP_HARD_IRQ, TRAP_SOFT_IRQ, TRAP_SIGNAL, TRAP_SEGV, TRAP_OPV, TRAP_PM, TRAP_DEBUG };
+
+/* ---- capability bits (c4m.js, devices.js) ---- */
+#define C4I_C4M   0x2
+#define C4I_C4MJS 0x8
+#define C4I_HRT   0x10
+#define C4I_SIG   0x20
+#define C4I_FLT   0x40
+#define C4I_PROT  0x80
+#define C4I_TRAPH 0x400
+#define C4I_PIT   0x800
+#define C4I_MBOX  0x2000
+#define C4I_FPU   0x10000
+#define C4I_DRV   0x40000
+#define C4I_MMU   0x80000
+#define C4I_ACCEL 0x100000
+#define C4I_GUI   0x4000
+#define C4I_SND   0x8000
+/* the accelerators' numbers (libjs/accel.js, accel.c) */
+#define ACC_BASE 0x1000
+#define ACC_END  0x2000
+
+/* ---- the block devices: the machine's disks as sectors, a window at
+ * 0x540 the kernel's alone (dev.c; docs/c4ix-ext2.md 1) ---- */
+#define BLK_BASE 0x540
+#define BLK_END  0x560
+/* ---- the hypervisor's machine manager (pc/hv.c), with --hv: a window
+ * every machine has, user mode's where its IOPM allows the devices ---- */
+#define HV_BASE  0x560
+#define HV_END   0x580
+#define C4I_BLK  0x200000
+#define C4I_HV   0x400000                /* the hypervisor's control machine, VM 0 (pc/hv.c, --hv) */
+#define C4I_HVG  0x800000                /* a guest of the hypervisor's (its window, to detach) */
+/* ---- the network card (net.c, docs/c4pc-network.md): a window the
+ * kernel's alone, where the machine is plugged into the hypervisor's switch ---- */
+#define NET_BASE 0x580
+#define NET_END  0x5a0
+#define C4I_NET  0x1000000
+struct netport; struct machine;
+void net_attach(struct machine *m, int id, const char *name);
+void net_detach(struct machine *m);
+int net_waiting(struct machine *m);
+void net_counts(struct machine *m, unsigned long long *c);
+i32 net_rd(struct machine *m, u32 a);
+void net_wr(struct machine *m, u32 a, i32 v);
+extern void (*net_kick_fn)(int id);
+/* the switch's way out (c4pc-host --net): frames for outside, and from it */
+extern void (*net_uplink_fn)(const u8 *f, u32 len);
+extern unsigned long long net_up_counts[4];
+void net_inject(const u8 *f, u32 len);
+/* the router (nat.c, docs/c4pc-network.md N4): the machines' way out
+ * through the PC's own card, 10.4.0.254 on the switch */
+extern int router_on;
+extern const u8 router_mac[6];
+extern void (*router_log)(const char *s);
+void router_start(const u8 *mac, void (*out)(const u8 *f, u32 len), u32 ip, int bits, u32 gw, u32 dns);
+void router_outside(const u8 *f, u32 len);
+void router_inside(const u8 *f, u32 len);
+void router_tick(i64 now_ms);
+int router_route(u32 *w);
+int router_forward(int proto, int oport, u32 ip, int port, int del);
+int router_info(char *s, int max);
+void net_from_router(const u8 *f, u32 len);
+/* the PC's own card (pc/e1000.c) */
+const char *e1000_init(void);
+int e1000_send(const u8 *f, u32 len);
+int e1000_poll(void (*fn)(const u8 *f, u32 len));
+int e1000_waiting(void);
+int e1000_link(void);
+extern u8 e1000_mac[6];
+extern const char *e1000_why;
+extern unsigned long long e1000_counts[5];
+/* the platform's devices, looked at while CPU 0 waits in par.c (pc.c: the card) */
+extern void (*par_poll_fn)(void);
+typedef struct blkdev {
+  u32 sectors; int flags;              /* 512-byte sectors; 1 read-only, 2 removable */
+  /* n sectors at lba to or from buf: 0, or -1 */
+  int (*rw)(struct blkdev *, int write, u32 lba, u32 n, u8 *buf);
+  int (*flush)(struct blkdev *);
+  /* a command that does not wait (dev.c's queue): started, 0, or -1 where
+   * it cannot be (rw does it then); and the one started looked at: 0 while
+   * it runs (WAIT: until it does not), 1 done, -1 failed, a read's sectors
+   * in its buf once it is done. 0 for a device that has none */
+  int (*start)(struct blkdev *, int write, u32 lba, u32 n, u8 *buf);
+  int (*poll)(struct blkdev *, int wait);
+  void *ctx;
+  char what[48];                       /* for the console */
+  unsigned long long rd, wr;           /* bytes read and written by a machine's BLK commands (INFO's blkN) */
+  unsigned long long io_rd, io_wr;     /* ... by the PC's own driver (ata.c: HOST's diskioN) */
+} blkdev;
+
+/* ---- the MMU's registers, a window at 0x500 (mmu.c, libjs/mmu.js) ---- */
+#define MMU_BASE  0x500
+#define MMU_END   0x540
+/* a C4IX page table entry's bits the host looks at (src/c4bb/sim/arena.js) */
+#define PTE_PIN   0x200
+#define PTE_SWAP  0x400
+
+/* ---- a file's bytes: shared by the drive that holds it and every fd
+ * open on it, freed when the last lets go (a file the ramdisk brought
+ * is never freed: refs < 0) ---- */
+/* A file's bytes. One of the boot disk's compressed files (drive.c, a
+ * member NAME.c4pcz) has Z, its gzip member where the archive is, and
+ * BYTES only once it is first read (blob_ready); USED orders them for
+ * letting go, ZSLOT is its place among them. */
+typedef struct blob { int refs; u32 len; u8 *bytes; const u8 *z; u32 zlen; u32 used; int zslot; } blob;
+int blob_ready(blob *b);           /* its bytes there to read: 1, or 0 (no memory, or not inflating) */
+int gz_size(const u8 *z, u32 n, u32 *size);
+int gz_inflate(const u8 *z, u32 n, u8 *out, u32 len);
+blob *blob_new(u32 len);           /* bytes zeroed */
+blob *blob_static(u8 *bytes, u32 len);
+void blob_ref(blob *b);
+void blob_unref(blob *b);
+
+/* ---- a drive: files by '/'-joined path from its root ---- */
+typedef struct drive {
+  struct smap *files;              /* name -> blob */
+  int writable;
+  char **dirs; int ndirs;          /* the search list (DISK_DIRS) */
+  void (*sink)(struct drive *, const char *name, blob *);   /* a file written, or 0 */
+  void (*remove)(struct drive *, const char *name);
+  void *ctx;                       /* the platform's */
+  /* a drive whose files are elsewhere (pc/cdrom.c), asked for by name
+   * rather than kept in files (dev.c): a file made when it is asked for
+   * (a listing, .c4pc-drive), or a file's size and where it is, which is
+   * read a range at a time; and the tray, opened, and the disc, looked
+   * at again (DISK_EJECT, DISK_RESCAN) */
+  blob *(*fetch)(struct drive *, const char *name);
+  int (*find)(struct drive *, const char *name, u32 *size, u32 *where);
+  u32 (*pread)(struct drive *, u32 where, u32 pos, u8 *buf, u32 n);
+  void (*eject)(struct drive *);
+  void (*rescan)(struct drive *);
+  /* what N:.c4pc-drive says of a drive of files: what it is, its KB in
+   * all and free (0: not known) */
+  const char *kind; u32 size_kb, used_kb, free_kb;
+} drive;
+
+/* string -> pointer, in insertion order of nothing (lookups only) */
+typedef struct smap smap;
+smap *smap_new(void);
+void *smap_get(smap *m, const char *k);
+void smap_set(smap *m, const char *k, void *v);   /* v replaces; the old one is the caller's */
+void *smap_del(smap *m, const char *k);           /* the old value, or 0 */
+
+/* u32 -> pointer */
+typedef struct imap imap;
+imap *imap_new(void);
+void *imap_get(imap *m, u32 k);
+void imap_set(imap *m, u32 k, void *v);
+void *imap_del(imap *m, u32 k);
+void imap_clear(imap *m, void (*f)(void *));
+void imap_free(imap *m, void (*f)(void *));   /* cleared, and the map itself freed */
+u32 imap_count(imap *m);                         /* the entries it holds */
+
+/* ---- the heap (heap.js) ---- */
+typedef struct heap heap;
+heap *heap_new(void);
+void heap_reset(heap *h, u32 base, u32 end);
+u32 heap_alloc(heap *h, i32 n);
+void heap_free(heap *h, u32 p);
+u32 heap_realloc(heap *h, u8 *mem, u32 p, i32 n);
+void heap_set_high(heap *h, int on);
+void heap_set_locked(heap *h, int on); /* every CPU's at once (par.c): under a lock */
+u32 heap_largest(heap *h);
+i32 heap_release(heap *h, i32 g);
+i32 heap_used(heap *h), heap_peak(heap *h), heap_gen(heap *h), heap_released(heap *h);
+void heap_set_gen(heap *h, i32 g);
+u32 heap_base(heap *h), heap_end(heap *h);
+
+/* ---- the machine ---- */
+typedef struct fdent fdent;
+typedef struct machine machine;
+typedef struct gui gui;
+
+/* ---- the MMU (mmu.c: libjs/mmu.js's Mmu) ---- */
+typedef struct mmu {
+  machine *m;
+  /* translations by virtual page: read, write, fetch -- the physical
+   * page or -1 -- and nx, known not runnable; log, the pages filled */
+  i32 *rd, *wr, *ex; u8 *nx; i32 *log; u32 nlog;
+  i32 cwins[12]; int ncwins;           /* lo, len, off of each code window kept */
+  i32 misses, faults;
+  int on, general;
+  word ptbr, ksp, iopm, faddr, finfo, fpc;
+  word s_lo, s_len, s_off, c_lo, c_len, c_off;   /* the stack and code windows */
+  word pte_at;                         /* probe's: the word the entry was read from */
+  word fpu_v;
+  /* a block opcode a fault stopped part way (block) */
+  struct { int has; word op, pc, sp, ptbr, d, s, n, k; } part;
+  void *jb;                            /* where a fault goes (a c4_jmp_buf), or 0 */
+} mmu;
+
+struct machine {
+  /* the arena: size is a power of two, and wmask makes every word index
+   * one inside it (libjs's typed arrays read 0 past the end instead) */
+  u8 *u8; word *w; u32 size, wmask, stack_top;
+  /* registers */
+  word pc, sp, bp, a, mode;
+  i64 cycle, skipped;
+  word trap_handler, cycle_interval, cycle_handler, trap_pc, trap_restores_interval;
+  int b_fired; i64 b_next_irq;
+  word sigh[64];                   /* signal handlers, 0..63 */
+  word pending_signal;
+  i64 missed_traps;
+  word tt, tp, hnd, jmode, jinterval;
+  i32 irq_hold;
+  int no_fpu;
+  /* the accelerators' loader (INFO's C4I_ACCEL; --no-accel) and the OS
+   * modules' switch (--no-osaccel, ACC_OS): accel.c */
+  int accel, osaccel;
+  /* INFO as native c4m's, no devices announced (c4pc-host --c4m) */
+  int c4m_info;
+  /* the display, when one is fitted (gui.c): the registers at 0x400-0x47F */
+  gui *gui;
+  /* the sound card, when one is fitted (snd.c): the registers at 0x480-0x4FF */
+  struct snd *snd;
+  i32 fpu_v;
+  i32 rom_stores;
+  heap *heap;
+  /* symbols for STRC: code address and name, sorted */
+  struct sym { u32 addr; char *name; } *syms; int nsyms;
+
+  /* ---- the devices (devices.js Devices) ---- */
+  int halted; i32 status;
+  int rom_reported;
+  i32 heap_base_reg, heap_end_reg;
+  u32 img_code, img_data, img_bss, img_end;
+  u32 stack_base, stack_top_reg; int stack_guard;
+  /* the keyboard: bytes waiting, and end of input */
+  u8 *rx; u32 rx_head, rx_tail, rx_cap;
+  int rx_eof, rx_starved, raw_kbd;
+  i64 sleep_ms; i64 nap_ms;
+  /* wall: TIME is the real clock, ms since wall_base (plat_now_ms), and a
+   * nap ends at nap_until on it (pc.c, at the keyboard); else TIME is
+   * cycles / MHz plus what was slept, the same every run */
+  int wall; i64 wall_base, nap_until;
+  u32 cycles_per_ms;
+  i64 t0;
+  i32 pit_ms, pit_armed; i64 pit_next;
+  i32 mbox_irq;
+  /* drives */
+  drive **drives; int ndrives; int drive;
+  /* fds */
+  imap *fds; i32 next_fd;
+  i32 disk_flags, disk_fd, disk_addr, disk_result, opname_result;
+  i32 uart_tx_addr, uart_tx_result;
+  i64 uart_activity, disk_activity;
+  /* the console tap */
+  int tap_on; u8 *tap_buf; u32 tap_len, tap_cap; i64 tap_dropped; i32 tap_addr, tap_result;
+  u8 *tap_in; u32 tap_in_len, tap_in_pos; int tap_in_on;
+  /* swap */
+  imap *swap_pages; u32 swap_slots; u32 swap_addr; i32 swap_result;
+  unsigned long long swap_rd, swap_wr;  /* bytes to and from its swap device (INFO's last blkN, "swap") */
+  /* swap on a disk's partition (dev_swap_disk): its device, first sector,
+   * and a bit a slot for those written there since the boot's reset */
+  blkdev *swap_dev; u32 swap_lba; u32 *swap_on;
+  volatile int swap_lk;                /* the swap's pages, which every CPU reaches (par.c) */
+  /* the block devices (BLK_*): fitted, selected, the next command's */
+  blkdev *blk[8]; int nblk, blk_sel;
+  u32 blk_lba, blk_nsect, blk_addr; i32 blk_result;
+  struct bq *bq;                       /* its commands that do not wait (dev.c, BLK_CMD 0x100 on), or 0 */
+  int reset_requested;
+  /* the console sink */
+  void (*on_byte)(machine *, int b);
+  /* the hypervisor's window (pc/hv.c, HV_BASE), where c4pc runs --hv:
+   * its registers' reader and writer, and this machine's id (0 VM 0) */
+  i32 (*hv_rd)(machine *, u32); void (*hv_wr)(machine *, u32, i32); int hv_id;
+  struct netport *net;                 /* its network card's port on the switch (net.c), or 0 */
+  /* the MMU when one is fitted (mmu_new); vm while the user loop runs,
+   * which makes the loads and stores translate. The user window (c4m.js
+   * kpa): where user addresses start, 0 for none, and udir the kernel's
+   * map of them. dma_ctx: the user task's MMU while its load or store is
+   * at a device, which checks the addresses it is given (arena.js dmaCtx) */
+  mmu *mmu; int vm; u32 uwin, udir; mmu *dma_ctx;
+
+  /* ---- several CPUs (smp.c: libjs/smp.js, par.js) ----
+   * Every CPU is a machine of its own over the same arena, heap and
+   * devices, as libjs's are Machines over one Devices: dv is the machine
+   * whose device fields (halted to on_byte above, the symbols) are the
+   * machine's -- CPU 0's, and a lone CPU's own. Everything else here is
+   * the CPU's: its registers, trap state, MMU. */
+  machine *dv;
+  struct smp *smp;
+  int cpu_id, cpu_state;               /* CPU_OFF ... (smp.c) */
+  int acc_k;                           /* the accelerators' hold and scratch: the PC processor's it runs on (accel.h) */
+  word local[64];                      /* the CPU-local window, 64 words from 0x800 */
+  volatile int ipi_pending;
+  int ipi_at_trap;                     /* for tests: an IPI only as a trap enters its handler */
+  word wait_addr, wait_val; i32 cpu_status;
+  i64 wake_at;
+  /* the parallel engine's (par.c): a CPU other than 0, which asks CPU 0
+   * for the devices and takes none of their interrupts; and serving,
+   * while CPU 0 runs its request on this machine */
+  int par_ap, serving;
+};
+
+/* the swap's lock: its pages, and its registers, are every CPU's own to
+ * use on the parallel engine (C4IX holds a lock of its own around a
+ * command, src/c4ix/mmu.c mmu_sop) */
+static inline void swap_lock(machine *m) {
+  while (__atomic_exchange_n(&m->dv->swap_lk, 1, __ATOMIC_ACQUIRE))
+    while (__atomic_load_n(&m->dv->swap_lk, __ATOMIC_RELAXED)) __builtin_ia32_pause();
+}
+static inline void swap_unlock(machine *m) { __atomic_store_n(&m->dv->swap_lk, 0, __ATOMIC_RELEASE); }
+
+/* ---- several CPUs (smp.c) ---- */
+#define C4I_SMP 0x100
+#define C4I_PAR 0x20000                  /* libjs's: the CPUs run at once, a thread each */
+#define LOCAL_BASE 0x800
+#define LOCAL_END  (0x800 + 64 * WB)       /* 0x900, or at 64 bits 0xA00 */
+enum { CPU_OFF, CPU_RUN, CPU_WAIT, CPU_SLEEP, CPU_HALT };
+typedef struct smp {
+  int n; i32 quantum;
+  machine **cpu;                       /* cpu[0] is the boot CPU, the hosts' */
+  i64 cycle;                           /* the machine's time: the round robin's (smp.js) */
+  int running;
+  struct par *par;                     /* the parallel engine (par.c), or 0: simulated */
+  volatile i32 time_ms;                /* par: the machine's time as CPU 0 last published it */
+} smp;
+typedef struct par par;
+/* n CPUs on m0's machine, a quantum of instructions each in turn */
+smp *smp_new(machine *m0, int n, i32 quantum);
+int smp_run(smp *s, i64 max_cycles);
+int smp_op(machine *m, word op);        /* CPUI ... IPI, on the CPU that runs it */
+i64 machine_clock(machine *m);         /* the machine's cycles: the round robin's with CPUs */
+void smp_cpu_reset(machine *m);        /* as at power-on, and when a CPU is started */
+/* the parallel engine (par.c): the CPUs other than 0 on the host's own,
+ * how many the machine then has */
+int par_start(smp *s);
+int par_start_on(smp *s, const int *procs);   /* CPU k on processor procs[k] (hv.c's guests) */
+int par_aps(smp *s);                          /* CPUs past 0 still in their loops */
+void par_pause(smp *s, int on);
+void par_wait0(smp *s, int ms);
+int par_ap_take(int pk);                       /* a pool processor runs the guest CPU it was given */
+int par_run0(smp *s, i64 max_cycles);
+int par_op(machine *m, word op);
+int par_sys(machine *m, word op);       /* a STOP, or -1 for sys's own way */
+word par_rd32(machine *m, u32 a);
+void par_wr(machine *m, u32 a, i32 v, int w8);
+void par_emit(machine *m, const u8 *b, u32 n);
+i64 par_clock(smp *s);
+/* after CPU 0's run stopped with r: 0 carry on, 1 run again, 2 over (*status) */
+int par_after(smp *s, int r, i32 *status);
+void par_shutdown(smp *s);
+void par_idle0(smp *s);
+i32 snd_ahead(struct snd *s, const u32 *qa, const i32 *qv, u32 h, u32 t, u32 mask);   /* AHEAD from another CPU, with its posted writes (par.c) */
+void par_stats(smp *s, char *buf, u32 len);   /* -s: a line on the other CPUs' requests and waits */                /* CPU 0 with nothing to do: until a request or an interrupt */
+/* what the platform gives the parallel engine: CPU k started on fn(k)
+ * (0 if it cannot be); a wait on CPU k until *kick is not seen, or ms
+ * pass (ms < 0: no limit); and a kick, which adds one and ends a wait */
+int plat_cpus(void);
+int plat_cpu_start(int k, void (*fn)(int));
+void plat_wait(int k, volatile int *kick, int seen, int ms);
+void plat_kick(int k, volatile int *kick);
+
+machine *machine_new(u32 arena_bytes, drive **drives, int ndrives, double mhz);
+/* the image, its arguments: the trampoline set up, the heap laid out (boot.js) */
+int machine_boot(machine *m, const u8 *image, u32 len, int argc, char **argv);
+int machine_run(machine *m, i64 max_cycles);
+/* how fast the interpreter runs here: c4 instructions a millisecond,
+ * timed for ms milliseconds on a loop of a scratch machine with an arena
+ * of bytes (c4pc -hz auto) */
+u32 machine_kips(int ms, u32 bytes);
+void machine_emit(machine *m, const u8 *b, u32 n);
+void machine_emits(machine *m, const char *s);
+void machine_stacktrace(machine *m);
+i64 machine_sim_ms(machine *m);
+void kbd_push(machine *m, int b);
+int kbd_pending(machine *m);
+
+/* devices (dev.c) */
+i32 dev_read32(machine *m, u32 addr);
+void dev_write32(machine *m, u32 addr, i32 val);
+i32 dev_disk_open(machine *m, u32 name_addr);
+i32 blk_read32(machine *m, u32 addr);  /* the block devices' window (BLK_BASE) */
+void blk_write32(machine *m, u32 addr, i32 val);
+extern volatile int blk_abusy;         /* commands that do not wait, queued or running: */
+void blk_apump(void);                  /* ... looked in on at the engines' boundaries */
+void dev_blk_hold(int on);             /* the disks' lock, the queue emptied first (cdrom.c's DMA) */
+void dev_blk_forget(machine *m);       /* a machine's commands finished and dropped (hv.c release) */
+i32 dev_disk_read(machine *m, i32 len);
+int dev_opcode_by_name(const char *name);
+void dev_con_bytes(machine *m, const u8 *b, u32 n);
+/* the bytes at addr up to a NUL, at most max, as a C string (static buffer
+ * of the caller's) */
+u32 dma_cstring(machine *m, u32 addr, char *out, u32 max);
+
+/* the MMU (mmu.c) */
+mmu *mmu_new(machine *m);              /* fitted, off until the guest turns it on */
+void mmu_reset(mmu *u);
+void mmu_rethrow(mmu *u);              /* the fault u has recorded, raised (par.c) */
+int mmu_run(mmu *u, i64 max_cycles);
+word mmu_read32(mmu *u, word x);       /* its registers, kernel mode's */
+void mmu_write32(mmu *u, word x, word v);
+/* user mode's loads and stores for sys(), the FPU, OPCD: a fault goes to
+ * the innermost catch (u->jb) */
+word mmu_ld32(mmu *u, word x);
+word mmu_ld8(mmu *u, word x);
+/* the physical page at va for a read or a write, or the fault (accel.c) */
+word mmu_frame(mmu *u, word va, int write);
+void mmu_st32(mmu *u, word x, word v);
+word mmu_phys(mmu *u, word x);       /* an atomic's word: its physical address, or a fault */
+void mmu_st8(mmu *u, word x, word v);
+int mmu_block(mmu *u, word op);         /* MSET, MCMP, MCPY in user mode */
+word mmu_peek(mmu *u, word pc);
+i64 mmu_dma_check(mmu *u, u32 addr, i32 len, int write, int pin);
+/* the kernel's map of user addresses (arena.js pteWord, kernelPte, kernelPhys) */
+i64 pte_word(machine *m, u32 dir, u32 va);
+word kernel_pte(machine *m, u32 udir, u32 x);
+i64 kernel_phys(machine *m, u32 udir, u32 x, int pin);
+
+/* the engine's, for mmu.c and the devices: a word's load and store at
+ * any address (m_ld32 and m_st32 are their names on the 32-bit machine) */
+word m_ldw(machine *m, word x);
+void m_stw(machine *m, word x, word v);
+#define m_ld32 m_ldw
+#define m_st32 m_stw
+int eng_trap(machine *m, word type, word param, word handler);
+int eng_halt(machine *m, i32 status);
+i32 eng_ld8(machine *m, word x);
+void eng_st8(machine *m, word x, word v);
+word eng_guard_lo(machine *m);
+/* an accelerator (accel.c): a STOP, or -1 for a number nobody has */
+int accel_op(machine *m, word op);
+int eng_sys(machine *m, word op);
+i64 eng_boundary(machine *m, i64 cycle, i64 next_irq);
+int eng_need_checks(machine *m);
+void eng_opv_trap(machine *m, word op);
+int eng_run_plain(machine *m, i64 max_cycles);
+void eng_rom_store(machine *m, word x, word v);
+word eng_bus_rd32(machine *m, u32 a);
+i32 eng_bus_rd8s(machine *m, u32 a);
+void eng_bus_wr32(machine *m, u32 a, word v);
+void eng_bus_wr8(machine *m, u32 a, i32 v);
+static inline int has_operand(word i) {
+  return i <= OP_ADJ || i == OP_JSRI || i == OP_JSRS || (i >= OP_LDL && i <= OP_IMMP) || i == OP_STL;
+}
+static inline int is_plain_op(word i) {
+  return (i >= OP_LEV && i <= OP_MOD) || i == OP__JMP || i == OP__ADJ || i == OP_C4CY ||
+         i == OP_JMPA || i == OP_LIP || i == OP_ADDL || i == OP_POPA || (i >= OP_LH && i <= OP_LCU);
+}
+/* the ROM a guest never stores to: below 0x20, and the opcode names */
+static inline int is_rom(word x, word n) {
+  i64 lo = x, hi = lo + n;
+  return (lo < 0x20 && hi > 0) || (lo < OPNAMES_ROM + (i64)(INS_SIZE * 5) && hi > OPNAMES_ROM);
+}
+
+/* the formatter (fmt.c): PRTF's bytes for fmt and its words */
+typedef struct obuf { u8 *b; u32 n, cap; } obuf;
+void ob_put(obuf *o, int c);
+void ob_puts(obuf *o, const char *s);
+void fmt_format(obuf *out, const u8 *fmt, u32 fmtlen, const word *args, int nargs,
+                u32 (*str)(void *ctx, uword addr, const u8 **p), void *ctx);
+
+/* the FPU (fpu.c) */
+word fpu_float(word op, word a, word b);
+/* a double's sub-op on plain memory: a, b and r byte addresses in mem (a
+ * the operand itself for 23 and 25) */
+int fpu_double_plain(u8 *mem, word op, word a, uword b, uword r, word *res);
+int fpu_op(machine *m, uword sp, word *res);   /* 0: no such sub-op */
+word flt_op(machine *m, uword sp);
+float f32_of(i32 bits);
+i32 bits_of_f32(float f);
+
+/* the drives (drive.c) */
+/* swap on a disk (dev.c): NSECT sectors at LBA of B, 8 a page, instead
+ * of the host's memory; and a page put out, as the kernel reaches it
+ * while it is out (0: a slot never written, unless CREATE) */
+void dev_swap_disk(machine *m, blkdev *b, u32 lba, u32 nsect);
+u8 *swap_page(machine *m, u32 slot, int create);
+drive *drive_new(int writable);
+void drive_put(drive *d, const char *name, blob *b);       /* takes the reference */
+/* a ustar archive's files onto a drive, by their paths (the PC's ramdisk) */
+int drive_add_tar(drive *d, u8 *tar, u32 len);
+
+/* ---- what the platform gives ---- */
+i64 plat_now_ms(void);                 /* a real millisecond clock */
+double plat_now_us(void);              /* ... and in microseconds, for the sound card */
+i32 plat_clock_secs(void);             /* the local time of day, in seconds since midnight */
+
+/* ---- the display (gui.c) ---- */
+gui *gui_new(machine *m, int w, int h);
+i32 gui_read32(gui *g, u32 a);
+void gui_write32(gui *g, u32 a, i32 v);
+i32 gui_rd(gui *g, machine *m, u32 a);          /* ... as machine M's CPU, whose task's space the device reaches */
+void gui_wr(gui *g, machine *m, u32 a, i32 v);
+int gui_irq_pending(gui *g);
+void gui_irq_taken(gui *g);
+void gui_tick(gui *g);
+void gui_mouse(gui *g, int dx256, int dy256, int buttons, int wheel);
+void gui_mouse_at(gui *g, int x, int y, int buttons);
+void gui_size(gui *g, int *w, int *h);  /* the display's, in its pixels */
+int gui_locked(gui *g);                 /* a program has the pointer (relative motion) */
+/* VMware's backdoor (pc/vmware.c): its absolute mouse, copy and paste,
+ * GuestRPC's requests and the shared folders, as a drive */
+int vmw_detect(int no_hb);
+int vmw_present(void);
+int vmw_mouse_init(void);
+int vmw_mouse(void);
+int vmw_mouse_poll(gui *g, int locked);
+/* VirtualBox's absolute mouse, through its VMMDev (pc/vbox.c) */
+int vbox_mouse_init(void);
+int vbox_mouse(void);
+int vbox_mouse_abs(int want, int *x, int *y);
+struct drive *vmw_drive(void);
+int vmw_poll(void);
+int vmw_host_us(uint64_t *us);
+void gui_key(gui *g, int down, int code, int ch, int mods);
+void gui_focus(gui *g, int on);
+int gui_attached(gui *g);
+int gui_wants_mouse(gui *g);   /* a ring that asked for the mouse's moves */
+u32 *gui_front(gui *g, int *w, int *h);
+int gui_take_dirty(gui *g, int *x0, int *y0, int *x1, int *y1);
+void gui_redraw_all(gui *g);
+int gui_thumb(gui *g, u32 *out, int w, int h);   /* the canvas shown, scaled (hv.c THUMB) */
+int gui_pointer(gui *g, int *x, int *y);
+void gui_stats(gui *g, u32 *commands, u32 *presents, u32 *events, u32 *flips);
+/* the screen's modes (pc.c: screen.c's), the one it is in; one the guest
+ * asked for (MODE), taken; the screens: which is shown, how many switches */
+void gui_set_modes(gui *g, const int *w, const int *h, int n, int cw, int ch);
+int gui_mode_request(gui *g, int *w, int *h);
+void gui_mode_now(gui *g, int w, int h);
+int gui_screen(gui *g);
+u32 gui_switches(gui *g);
+/* memory as a device reaches it (dev.c), and a space's own (mmu.c) */
+i64 dev_dma(machine *m, u32 addr, i32 len, int write, int pin);
+u32 dev_dma_read(machine *m, u32 addr, u32 len, u8 *out);
+u32 dev_dma_write(machine *m, u32 addr, const u8 *b, u32 len);
+i64 mmu_dma_space(machine *m, u32 ptbr, u32 addr, i32 len, int write);
+word mmu_ptbr(mmu *u);
+void plat_fatal(const char *msg);      /* never returns */
+/* CD drives (cdrom.c): the PC's, from base on (pc.c); and an ISO image's (c4pc-host --cdrom) */
+int cdrom_find(drive **drives, int *nd, int max, int base, void (*log)(const char *));
+drive *cdrom_image(int (*rd)(void *, u32, u32, u8 *), void *ctx, u32 blocks, const char *what);
+
+/* the little of libc the engine uses: the PC build has its own (pc/libc.c) */
+void *xmalloc(size_t n);               /* zeroed; fatal when there is none */
+void *xmalloc_arena(size_t n);         /* the same, for a machine's arena: above 4 GB on a PC that has it (pc/libc.c) */
+void *xrealloc(void *p, size_t n);
+char *xstrdup(const char *s);
+void xfree(void *p);
+/* the device lock (engine.c): set by pc/hv.c while guests run on
+ * processors of their own; eng_lock_mark/back undo what a fault jumped
+ * past (mmu.c's catches, par.c's) */
+extern void (*eng_lock_fn)(int on);
+extern int (*eng_lock_depth_fn)(void);
+int eng_lock_mark(void);
+void eng_lock_back(int depth);
+#endif

@@ -1,0 +1,15 @@
+sdl/
+audiolib.vcxproj
+audiolib.vcxproj.filters
+blood.vcxproj
+blood.vcxproj.filters
+build.sln
+build.vcxproj
+build.vcxproj.filters
+c4dos.dir
+duke3d.vcxproj
+duke3d.vcxproj.filters
+kenbuild.vcxproj
+kenbuild.vcxproj.filters
+mact.vcxproj
+mact.vcxproj.filters

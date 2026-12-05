@@ -42,10 +42,179 @@ static int sys_block(struct vnode *vn, int pos) {
     return 0;
 }
 
+// Sleep MS ms and run the syscall again (TCP's waits for room to write
+// and for a handshake, which nothing wakes a blocked task for)
+static int sys_nap(int ms) {
+    struct task *t;
+    int until;
+    t = sched_current();
+    if (sched_in_trap()) {
+        t->ev_wait = 0;
+        t->ck_wake = __time() + ms;
+        task_state(t, TS_SLEEPING);
+        sys_restart = 1;
+        return 1;
+    }
+    until = __time() + ms;
+    while (__time() - until < 0) sched_yield();
+    return 0;
+}
+
+// ---- poll (SYS_POLL) ----
+// What each task in poll waits for, kept in the kernel's memory for the
+// scheduler's look each ms (sys_pollready): the task's own list is in its
+// address space under the MMU, which another task's trap cannot read. A
+// slot is a task's from its first look until its poll returns, or it ends
+// (sys_pollgone); a restarted poll finds its slot, and with it its deadline.
+// For each, the bits of its fds (FD_MAX, two words of 32) to read
+// (POLL_IN), to write (POLL_OUT), and all it polls (for POLL_HUP and
+// POLL_ERR, which nobody need ask for); when its time is up; and whether
+// the console is among them, whose input nothing announces.
+enum { NPOLLER = 64 };
+static struct task *poll_who[NPOLLER];
+static int poll_rd[NPOLLER * 2];
+static int poll_wr[NPOLLER * 2];
+static int poll_any[NPOLLER * 2];
+static int poll_until[NPOLLER];
+static int poll_ever[NPOLLER];         // no time limit
+static int poll_con[NPOLLER];
+
+// T's slot (0: a free one), or -1. Under the scheduler's lock
+static int poll_slot(struct task *t) {
+    int k;
+    k = 0;
+    while (k < NPOLLER) {
+        if (poll_who[k] == t) return k;
+        ++k;
+    }
+    return 0 - 1;
+}
+
+void sys_pollgone(struct task *t) {
+    int k;
+    sched_lock();
+    if ((k = poll_slot(t)) >= 0) poll_who[k] = 0;
+    sched_unlock();
+}
+
+// P's N entries {fd, events, revents}: each's revents, how many have some;
+// with slot K (not -1), what they ask noted in it
+static int poll_scan(struct task *t, int *p, int n, int k) {
+    struct file *f;
+    int i, fd, ev, r, got, w, b;
+    if (k >= 0) {
+        poll_rd[k * 2] = 0; poll_rd[k * 2 + 1] = 0;
+        poll_wr[k * 2] = 0; poll_wr[k * 2 + 1] = 0;
+        poll_any[k * 2] = 0; poll_any[k * 2 + 1] = 0;
+        poll_con[k] = 0;
+    }
+    got = 0;
+    i = 0;
+    while (i < n) {
+        fd = p[i * 3];
+        ev = p[i * 3 + 1];
+        r = 0;
+        if (fd >= 0) {
+            if (!(f = fd_get(t, fd))) r = POLL_NVAL;
+            else {
+                r = vfs_pollev(f) & (ev | POLL_ERR | POLL_HUP);
+                if (k >= 0) {
+                    w = k * 2 + (fd >> 5);
+                    b = 1 << (fd & 31);
+                    poll_any[w] = poll_any[w] | b;
+                    if (ev & POLL_IN) poll_rd[w] = poll_rd[w] | b;
+                    if (ev & POLL_OUT) poll_wr[w] = poll_wr[w] | b;
+                    if (f->vn->type == VN_CONSOLE) poll_con[k] = 1;
+                }
+            }
+        }
+        p[i * 3 + 2] = r;
+        if (r) ++got;
+        ++i;
+    }
+    return got;
+}
+
+// Asked each ms of a task asleep in SYS_POLL, under the scheduler's lock:
+// has something it polls for come? CHANGED, some pipe or socket has
+// changed since it last looked; if none has, only the console can have.
+// 1 also when there is nothing to look at: it runs, and its poll looks.
+int sys_pollready(struct task *t, int changed) {
+    struct file *f;
+    int k, fd, w, b, ev;
+    if ((k = poll_slot(t)) < 0) return 1;
+    if (!changed && !poll_con[k]) return 0;
+    fd = 0;
+    while (fd < FDT(t)->fdtop && fd < FD_MAX) {
+        w = k * 2 + (fd >> 5);
+        b = 1 << (fd & 31);
+        if (poll_any[w] & b) {
+            if (!(f = (struct file *)FDT(t)->fds[fd])) return 1;
+            ev = POLL_ERR | POLL_HUP;
+            if (poll_rd[w] & b) ev = ev | POLL_IN;
+            if (poll_wr[w] & b) ev = ev | POLL_OUT;
+            if (vfs_pollev(f) & ev) return 1;
+        }
+        ++fd;
+    }
+    return 0;
+}
+
+// poll: P's N entries looked at; if none has what it asks, a sleep until one
+// does or MS have passed (-1: no limit), and the call again (sys_restart)
+static int sys_poll(struct task *t, int *p, int n, int ms) {
+    int k, r, now;
+    now = __time();
+    if (!sched_in_trap()) {
+        // a kernel task's, looked at between yields
+        while (!(r = poll_scan(t, p, n, 0 - 1)) && ms) {
+            if (ms > 0 && __time() - now >= ms) return 0;
+            sched_yield();
+        }
+        return r;
+    }
+    sched_lock();
+    k = poll_slot(t);
+    if (k < 0 && ms) {
+        if ((k = poll_slot(0)) < 0) { sched_unlock(); return 0 - 1; }    // NPOLLER polling already
+        poll_who[k] = t;
+        poll_ever[k] = ms < 0;
+        poll_until[k] = now + ms;
+    }
+    sched_evmark(t);
+    r = poll_scan(t, p, n, k);
+    if (r || !ms || (!poll_ever[k] && now - poll_until[k] >= 0)) {
+        if (k >= 0) poll_who[k] = 0;
+        sched_unlock();
+        return r;
+    }
+    // with no limit, a look a minute anyway: a wake missed costs that
+    t->ev_wait = 4;
+    t->ck_wake = poll_ever[k] ? now + 60000 : poll_until[k];
+    sched_unlock();
+    task_state(t, TS_SLEEPING);
+    sys_restart = 1;
+    return 0;
+}
+
 int sys_write(int fd, char *buf, int len) {
     struct file *f;
-    if (!(f = fd_get(sched_current(), fd))) return -1;
-    return vfs_write(f, buf, len);
+    struct task *t;
+    int r;
+    t = sched_current();
+    if (!(f = fd_get(t, fd))) return -1;
+    if (f->vn->type != VN_SOCK) return vfs_write(f, buf, len);
+    // a TCP connection's send ring full: the writer waits for room, a ms at a time
+    while ((r = net_write(f->vn->host, buf, len)) == NET_AGAIN) {
+        // O_NONBLOCK: as much as there is room for (POLL_OUT says some)
+        if (f->flags & C4IX_O_NONBLOCK) {
+            if ((r = net_room(f->vn->host)) <= 0) return -1;
+            return net_write(f->vn->host, buf, r);
+        }
+        if (sys_nap(1)) return 0;                 // trap path: restarting
+        if (!(f = fd_get(t, fd)) || f->vn->type != VN_SOCK) return -1;
+    }
+    return r;
 }
 
 int sys_read(int fd, char *buf, int len) {
@@ -63,9 +232,244 @@ int sys_read(int fd, char *buf, int len) {
     return vfs_read(f, buf, len);
 }
 
+enum { SYS_STEP = 131072 };
+
+// A chain let go of (its call done, left, or its task gone): the disk's
+// commands for it waited for, its read's buffer freed
+void sys_steps_end(struct task *t) {
+    int fail;
+    blk_aheld((int)t, 1, &fail);
+    if (t->stepbuf) { free(t->stepbuf); t->stepbuf = 0; }
+    t->stepdone = 0;
+    t->stepfail = 0;
+}
+
+// A read's steps where the disk has commands that do not wait (c4pc): two
+// runs of the file in flight at a time, into the halves of the task's own
+// buffer (t->stepbuf, after a header), while it naps a ms at a time and
+// the CPU and the kernel's lock are the rest's; each given to the
+// program's buffer in order as it comes, and the next started. Its
+// position is past what is in flight; a run the disk refused ends the
+// call where the bytes given end, and the position goes back to there.
+enum { SB_LEN = 0, SB_SLOT = 2, SB_HEAD = 4, SB_CNT = 5, SB_END = 6, SB_FAIL = 7, SB_INFL = 8, SB_HDR = 128 };   // the header: 16 words, at 8 bytes too
+static int sys_rsteps(struct task *t, struct file *f, int *args) {
+    int *h;
+    int i, k, s, r, want, d, moved, given;
+    if (!t->stepbuf) {
+        if (!(t->stepbuf = vfs_malloc(SB_HDR + 2 * SYS_STEP))) return vfs_read(f, (char *)args[1], args[2] > SYS_STEP ? SYS_STEP : args[2]);
+        memset(t->stepbuf, 0, SB_HDR);
+        h = (int *)t->stepbuf;
+        h[SB_SLOT] = 0 - 1;
+        h[SB_SLOT + 1] = 0 - 1;
+        t->stepdone = 0;
+        t->stepfail = 0;
+    }
+    h = (int *)t->stepbuf;
+    given = 0;
+    while (1) {
+        moved = 0;
+        // what has come, given in order
+        while (h[SB_CNT]) {
+            i = h[SB_HEAD];
+            if ((s = h[SB_SLOT + i]) >= 0) {
+                if (!(r = blk_adone(s, h[SB_FAIL]))) break;
+                h[SB_SLOT + i] = 0 - 1;
+                if (r < 0) h[SB_FAIL] = 1;
+            }
+            k = h[SB_LEN + i];
+            if (!h[SB_FAIL] && !uaccess(args[1], k, 1)) h[SB_FAIL] = 1;
+            if (!h[SB_FAIL]) {
+                memcpy((char *)args[1], t->stepbuf + SB_HDR + i * SYS_STEP, k);
+                t->stepdone = t->stepdone + k;
+                args[1] = args[1] + k;
+                args[2] = args[2] - k;
+                h[SB_INFL] = h[SB_INFL] - k;
+                given = given + k;
+            }
+            h[SB_HEAD] = i ^ 1;
+            h[SB_CNT] = h[SB_CNT] - 1;
+            moved = 1;
+        }
+        // the next runs started, while there is room and it wants more
+        while (!h[SB_FAIL] && !h[SB_END] && h[SB_CNT] < 2 && (want = args[2] - h[SB_INFL]) > 0) {
+            i = (h[SB_HEAD] + h[SB_CNT]) & 1;
+            r = vfs_aread(f, t->stepbuf + SB_HDR + i * SYS_STEP, want < SYS_STEP ? want : SYS_STEP, &s);
+            if (r <= 0) { h[SB_END] = 1; if (r < 0) h[SB_FAIL] = 1; break; }
+            h[SB_LEN + i] = r;
+            h[SB_SLOT + i] = s;
+            h[SB_CNT] = h[SB_CNT] + 1;
+            h[SB_INFL] = h[SB_INFL] + r;
+            moved = 1;
+        }
+        if (!h[SB_CNT]) break;
+        // a step's worth given: the turns go round, the next runs in
+        // flight meanwhile (the disk keeps up with a look straight after:
+        // QEMU's 128 KB came in before it, and the whole of a 53 MB read
+        // was one trap, the shell on the other CPU kept waiting for it)
+        if (given >= SYS_STEP) {
+            t->stepnext = args[1];
+            sys_restart = 1;
+            return 0;
+        }
+        // something given or started: looked at again before a nap (a
+        // file's, a guest's disk's: done as they start)
+        if (moved) continue;
+        t->stepnext = args[1];
+        sys_nap(1);
+        return 0;
+    }
+    // the bytes started but not given: the position back to the end of those given
+    if (h[SB_INFL]) f->pos = f->pos - h[SB_INFL];
+    r = h[SB_FAIL];
+    d = t->stepdone;
+    sys_steps_end(t);
+    if (d) return d;
+    return r ? 0 - 1 : 0;
+}
+
+// A read or write of a disk's file, a step of SYS_STEP bytes a trap. The
+// kernel serves a trap start to finish, holding the kernel lock, and
+// nothing else runs on its CPU meanwhile -- nor anything that needs the
+// lock, on any: vm mkdisk's writes of a MB were 2.6M cycles of ext2 and the
+// disk's time each, against a slice of 50K, so it had nearly all of the
+// machine while it wrote 1.5 GB, and the desktop and the shells froze. So
+// a call for more is the same syscall again for what is left (sys_restart,
+// its buffer and length moved on in the task's own arguments), and the
+// turns go round between its steps. The program sees one call for the
+// whole: the steps' bytes are counted (t->stepdone) and given at the last,
+// or where a step falls short (a read at the end of its file). A write's
+// metadata is committed once, at the last (vfs_nocommit: write-through
+// files). Writes step on an ext2 file (vfs_on_disk); reads on one still on
+// a disk or a drive (vfs_from_device), whose bytes the device brings.
+// Where the disk has commands that do not wait (c4pc, blk_async), a
+// write's runs are those (ext2_awrite), two in flight at a time while the
+// next step is made, the step napping for room; the last waits for them,
+// and a failed one fails the call. A read's go as sys_rsteps says.
+static int sys_steps(struct task *t, int *args, int wr) {
+    struct file *f;
+    int n, r, d, fail;
+    n = args[2];
+    // a chain left over from a call that did not come back for the rest
+    // (killed, or a signal's handler in between): not this one's
+    if (t && (t->stepdone || t->stepbuf) && t->stepnext != args[1]) sys_steps_end(t);
+    if (!wr && t && (n > SYS_STEP || t->stepbuf) && sched_in_trap() && (f = fd_get(t, args[0])) && vfs_aread_ok(f) && blk_async())
+        return sys_rsteps(t, f, args);
+    if (n > SYS_STEP && t && sched_in_trap() && (f = fd_get(t, args[0])) && (wr ? vfs_on_disk(f) : vfs_from_device(f))) {
+        if (wr) {
+            if (blk_aheld((int)t, 0, &fail) >= 2) {
+                // the disk has two of this one's still: a ms, and again
+                if (fail) t->stepfail = 1;
+                t->stepnext = args[1];
+                sys_nap(1);
+                return 0;
+            }
+            if (fail) t->stepfail = 1;
+            ext2_awrite = 1;
+            vfs_nocommit = 1;
+            r = vfs_write(f, (char *)args[1], SYS_STEP);
+            vfs_nocommit = 0;
+            ext2_awrite = 0;
+        } else r = vfs_read(f, (char *)args[1], SYS_STEP);
+        if (r == SYS_STEP) {
+            t->stepdone = t->stepdone + r;
+            args[1] = args[1] + r;
+            args[2] = n - r;
+            t->stepnext = args[1];
+            sys_restart = 1;
+            return 0;
+        }
+        if (wr) {
+            vfs_commit_file(f);
+            blk_aheld((int)t, 1, &fail);
+            if (fail) t->stepfail = 1;
+        }
+        d = t->stepdone;
+        fail = t->stepfail;
+        t->stepdone = 0;
+        t->stepfail = 0;
+        if (fail) return 0 - 1;                 // the disk refused some of it
+        if (r < 0) return d ? d : 0 - 1;
+        return d + r;
+    }
+    // served whole: the rest of the buffer checked too (sys_args_ok checked a step's)
+    if (n > SYS_STEP && !uaccess(args[1] + SYS_STEP, n - SYS_STEP, !wr)) r = 0 - 1;
+    else r = wr ? sys_write(args[0], (char *)args[1], n) : sys_read(args[0], (char *)args[1], n);
+    if (t && t->stepdone) {
+        // a chain's last: its commands waited for
+        if (wr) {
+            blk_aheld((int)t, 1, &fail);
+            if (fail) t->stepfail = 1;
+        }
+        d = t->stepdone;
+        fail = t->stepfail;
+        t->stepdone = 0;
+        t->stepfail = 0;
+        if (fail) return 0 - 1;
+        r = r < 0 ? d : d + r;
+    }
+    return r;
+}
+
 static int sys_same(char *a, char *b) {
     while (*a && *a == *b) { ++a; ++b; }
     return *a == *b;
+}
+
+// PATH from the caller's working directory, in the kernel's heap (a
+// task's image, sys_exe), or 0 with no memory
+char *sys_abspath(char *path) {
+    char cwd[PATH_MAX];
+    char *s;
+    int n, k, i;
+    if (path[0] == '.' && path[1] == '/') path = path + 2;
+    n = 0;
+    while (path[n]) ++n;
+    k = 0;
+    if (path[0] != '/') {
+        k = sys_getcwd(cwd, PATH_MAX);
+        if (k <= 1) k = 0;          // "/" itself: the path's own / follows
+    }
+    if (!(s = (char *)malloc(k + n + 2))) return 0;
+    i = 0;
+    while (i < k) { s[i] = cwd[i]; ++i; }
+    if (path[0] != '/') { s[i] = '/'; ++i; }
+    k = 0;
+    while (k < n) { s[i] = path[k]; ++i; ++k; }
+    s[i] = 0;
+    return s;
+}
+
+// /proc/self/exe and /proc/N/exe: the path of the image the task runs,
+// which open, execve, spawn and readlink use in their place. A vfork
+// child that has not exec'd, and a thread, run their parent's image, so
+// it is the parent's (Busybox's NOMMU re_exec, a vfork child's execv of
+// /proc/self/exe). 0 for any other path.
+char *sys_exe(char *path) {
+    char *p;
+    struct task *t;
+    int id;
+    p = "/proc/";
+    while (*p && *p == *path) { ++p; ++path; }
+    if (*p) return 0;
+    if (sys_same(path, "self/exe")) t = sched_current();
+    else {
+        if (*path < '0' || *path > '9') return 0;
+        id = 0;
+        while (*path >= '0' && *path <= '9') { id = id * 10 + *path - '0'; ++path; }
+        if (!sys_same(path, "/exe") || !(t = task_get(id))) return 0;
+    }
+    while (t && !t->exe && t->vfparent) t = t->vfparent;
+    return t ? (char *)t->exe : 0;
+}
+
+// readlink: only sys_exe's paths are links. The bytes put, no 0 after.
+static int sys_readlink(char *path, char *buf, int len) {
+    char *e;
+    int n;
+    if (!(e = sys_exe(path))) return -1;
+    n = 0;
+    while (e[n] && n < len) { buf[n] = e[n]; ++n; }
+    return n;
 }
 
 // RAM files first, host files second -- the same precedence C4KE's
@@ -84,9 +488,11 @@ int sys_open(char *path, int flags) {
     struct vnode *vn;
     struct task *t;
     struct file *in;
+    char *e;
     int h, fd;
 
     t = sched_current();
+    if ((e = sys_exe(path))) path = e;
     if ((sys_same(path, "/dev/stdin") || sys_same(path, "/dev/tty"))
         && (in = fd_get(t, FD_STDIN)) && in->vn->type != VN_CONSOLE)
         return fd_open_vnode(t, in->vn, C4IX_O_RDONLY | (flags & C4IX_O_NONBLOCK));
@@ -98,7 +504,7 @@ int sys_open(char *path, int flags) {
     }
     if ((vn = vfs_lookup(path))) {
         if (vn->type == VN_PROC && (flags & 3)) return -1;   // /proc/uptime is read-only
-        if (flags & C4IX_O_TRUNC) vfs_truncate(vn, 0);   // the host bytes are not wanted
+        if ((flags & C4IX_O_TRUNC) && vn->type != VN_NULL) vfs_truncate(vn, 0);   // the host bytes are not wanted
         return fd_open_vnode(t, vn, flags);
     }
     if (flags & C4IX_O_CREAT) {
@@ -268,14 +674,82 @@ int sys_readdir(char *path, int index, char *name) {
 // parent's, so it is all copied, and the task renamed, before any of
 // that is freed. The old stack is the one this handler runs on, so it
 // goes at the next trap.
+// execve in a program with threads (docs/c4ix-threads.md): every thread
+// of leader L but KEEP ended, and released once off its CPU -- its stack
+// is in L's space, which the new image may replace. 1 when none is left,
+// 0 while one is still on a CPU.
+static int sys_threads_end(struct task *l, struct task *keep) {
+    struct task *w;
+    int busy, again;
+    busy = 0;
+    again = 1;
+    while (again) {
+        again = 0;
+        w = task_head;
+        while (w && !again) {
+            if (w != keep && (w->tflags & TF_THREAD) && w->vfparent == l) {
+                if (w->state != TS_ZOMBIE) {
+                    w->thread_alone = 1;          // ended alone: not taking the program with it
+                    task_zombify(w, 0);
+                    again = 1;
+                } else if (!task_busy(w)) {
+                    task_release(w);
+                    again = 1;
+                } else busy = 1;
+            }
+            if (!again) w = w->next;
+        }
+    }
+    return !busy;
+}
+
+// Thread T, execve'ing, takes its program over from leader L (Linux's
+// way): L's id, parent, descriptors and cwd become T's, T leaves the
+// group (the new image is in a space of its own, mmu_adopt), and L ends
+// with no parent, its memory kept until T's old stack in it is freed
+// (stale_leader, at this CPU's next trap).
+static void sys_exec_takeover(struct task *t, struct task *l) {
+    int id, k;
+    id = t->id; t->id = l->id; l->id = id;
+    t->parent = l->parent;
+    l->parent = 0 - 1;
+    k = 0;
+    while (k < FD_MAX) {
+        t->fds[k] = l->fds[k]; l->fds[k] = 0;
+        t->fdcloexec[k] = l->fdcloexec[k]; l->fdcloexec[k] = 0;
+        ++k;
+    }
+    t->fdtop = l->fdtop; l->fdtop = 0;
+    t->cwd = l->cwd;
+    TF_CLR(t, TF_THREAD);
+    t->vfparent = 0;
+    t->img_libs = 0; t->img_nlibs = 0;
+    t->thread_alone = 0;
+    sched_stale_leader = l;              // its nthreads still counts T, for the old stack
+    task_zombify(l, 0);
+}
+
 static int sys_execve(char *path, char **argv, char **envp) {
     struct c4r_image img;
     struct task *t;
     char *name;
     int argc, av, ad, ev, ed, ostack, ok, i;
+    struct task *l;
 
     t = sched_current();
     if (!t || !sched_in_trap() || t->privs != PRIV_USER) return -1;
+    if ((name = sys_exe(path))) path = name;
+    // a program with threads: the others end first, and are off their CPUs
+    // before the image they run goes (a millisecond's sleep at a time,
+    // the call run again)
+    l = (t->tflags & TF_THREAD) ? (struct task *)t->vfparent : t;
+    if (l->nthreads && !sys_threads_end(l, t)) {
+        t->ev_wait = 0;
+        t->ck_wake = __time() + 1;
+        task_state(t, TS_SLEEPING);
+        sys_restart = 1;
+        return 0;
+    }
     loader_uva = mmu_on;
     ok = c4r_load(path, &img);
     loader_uva = 0;
@@ -286,6 +760,8 @@ static int sys_execve(char *path, char **argv, char **envp) {
         c4r_unload(&img);
         return -1;
     }
+    // a thread's: the image loads, so the program is its now
+    if (t != l) sys_exec_takeover(t, l);
     // A vfork child's stack is its parent's choice for its children; any
     // other task keeps the size it has
     ostack = t->stack;
@@ -305,6 +781,12 @@ static int sys_execve(char *path, char **argv, char **envp) {
     i = 0;
     while (name[i] && i < TASK_NAME_MAX - 1) { t->name[i] = name[i]; ++i; }
     t->name[i] = 0;
+    // its image now, for /proc/self/exe (copied before the old goes: PATH
+    // may be it)
+    if ((name = sys_abspath(path))) {
+        if (t->exe) free((char *)t->exe);
+        t->exe = (int)name;
+    }
 
     task_drop_image(t);
     ck_exec_reset(t);
@@ -357,7 +839,7 @@ static int sys_waitpid(int pid, int *st, int opts) {
     any = 0;
     c = task_head;
     while (c) {
-        if (c->parent == t->id && c != t && (pid == -1 || c->id == pid)) {
+        if (c->parent == t->id && c != t && !(c->tflags & TF_THREAD) && (pid == -1 || c->id == pid)) {
             if (c->state == TS_ZOMBIE) {
                 if (st) { st[0] = c->exitcode; st[1] = c->killsig; }
                 id = c->id;
@@ -405,10 +887,98 @@ static int sys_waitpid(int pid, int *st, int opts) {
 // desktop cannot keep a game off the screen; one that did not agree to
 // give way is never asked, and a second program is told no. One level
 // deep: the desktop under a game, never a game under a game.
-enum { DISP_GRACE = 1000 };
-static int disp_holder, disp_hyields;               // who has it; gives way?
-static int disp_prev, disp_pyields;                 // who gave way to it
+//
+// Alt+Tab, where the display keeps screens (its CAPS' GUI_CAP_SCREENS:
+// libjs/gui-device.js, c4pc's gui.c). Each program that has the whole
+// display draws on a screen of its own: its rings, its canvas, its
+// pictures and pointer, which the display puts away whole when another is
+// shown and brings back as they were (GUI_SCREEN). The kernel picks the
+// screens: the first holder's is the one shown, and a program the holder
+// gives way to gets one nobody has. While a game has the display over the
+// desktop, the display watches for Alt+Tab (GUI_SWITCH armed) and does not
+// give it to the game; each ms (sched_tick, sys_display_tick) the kernel
+// looks, and when it was pressed, parks the game: it is held (TF_PARKED,
+// not run, as a DOS game Windows 3 put in the background was suspended),
+// its screen put away, and the desktop has the display back as if the game
+// had given it up. The desktop lists the parked (DISP_PARKED) beside its
+// windows, and brings one back (DISP_RESUME), giving way to it as to a
+// game that asks: the game's screen is shown again as it left it, and the
+// game runs on from where it stopped, never having known. A parked game
+// that dies, or is killed, has its screen forgotten (GUI_SCRDROP).
+// DISP_NPARK at once; a fourth game's Alt+Tab does nothing. While a game
+// is parked the sound card is muted (its master's bit 8): a game stopped
+// mid-tune leaves the AdLib's notes held, a drone under the desktop (Doom
+// measured so); resumed, it is unmuted, unless the desktop's volume
+// control set the master meanwhile.
+enum { DISP_GRACE = 1000, DISP_NPARK = 3, DISP_NSCR = 4 };
+static int disp_holder, disp_hyields, disp_hscr;    // who has it; gives way?; its screen
+static int disp_prev, disp_pyields, disp_pscr;      // who gave way to it
 static int disp_want, disp_wyields, disp_want_at;   // who asks, and since when
+static int disp_park[DISP_NPARK], disp_kyields[DISP_NPARK], disp_kscr[DISP_NPARK];   // parked,
+static int disp_npark;                              // the last parked first
+static int disp_shown;                              // the screen the display shows
+static int disp_caps;                               // 1 it keeps screens, -1 not, 0 not yet asked
+int disp_armed;                                     // GUI_SWITCH armed: sched_tick looks
+static int disp_snd = 0 - 1;                        // the master before a park muted it, or -1
+
+static int disp_screens() {
+    if (!disp_caps) disp_caps = host_has(C4IX_I_GUI) && (*(int *)C4IX_GUI_CAPS & C4IX_GUI_CAP_SCREENS) ? 1 : 0 - 1;
+    return disp_caps > 0;
+}
+// screen S on the display, and S forgotten (not the one shown)
+static void disp_show(int s) {
+    if (!disp_screens() || s == disp_shown) return;
+    *(int *)C4IX_GUI_SCREEN = s;
+    disp_shown = s;
+}
+static void disp_forget(int s) {
+    if (disp_screens() && s != disp_shown) *(int *)C4IX_GUI_SCRDROP = s;
+}
+// The sound muted while a game is parked; back as it was when none is,
+// unless something else set the master since
+static void disp_quiet() {
+    int v;
+    if (!host_has(C4IX_I_SND)) return;
+    if (disp_npark && disp_snd < 0 && disp_holder && !disp_prev) {
+        disp_snd = *(int *)C4IX_SND_MASTER;
+        *(int *)C4IX_SND_MASTER = disp_snd | C4IX_SND_MUTE;
+    } else if (disp_snd >= 0 && !(disp_npark && !disp_prev)) {
+        v = *(int *)C4IX_SND_MASTER;
+        if (v == (disp_snd | C4IX_SND_MUTE)) *(int *)C4IX_SND_MASTER = disp_snd;
+        disp_snd = 0 - 1;
+    }
+}
+
+// Alt+Tab watched for while a game has the display over one who gave way
+static void disp_arm() {
+    int on;
+    if (!disp_screens()) return;
+    on = disp_holder && disp_prev ? 1 : 0;
+    if (on != disp_armed) { disp_armed = on; *(int *)C4IX_GUI_SWITCH = on; }
+    disp_quiet();
+}
+// a screen nobody has: not the holder's, nor who gave way's, nor a parked game's
+static int disp_free_screen() {
+    int s, k, used;
+    s = 0;
+    while (s < DISP_NSCR) {
+        used = (disp_holder && s == disp_hscr) || (disp_prev && s == disp_pscr);
+        k = 0;
+        while (k < disp_npark) { if (disp_kscr[k] == s) used = 1; ++k; }
+        if (!used) return s;
+        ++s;
+    }
+    return 0;
+}
+
+// the K'th parked off the list
+static void disp_unpark(int k) {
+    --disp_npark;
+    while (k < disp_npark) {
+        disp_park[k] = disp_park[k + 1]; disp_kyields[k] = disp_kyields[k + 1]; disp_kscr[k] = disp_kscr[k + 1];
+        ++k;
+    }
+}
 
 // A holder asleep on the clock or its event ring looks now
 static void disp_nudge(int id) {
@@ -418,27 +988,91 @@ static void disp_nudge(int id) {
 }
 
 static void disp_pass() {
-    disp_prev = disp_holder; disp_pyields = disp_hyields;
-    disp_holder = disp_want; disp_hyields = disp_wyields;
+    int s;
+    s = disp_free_screen();
+    disp_prev = disp_holder; disp_pyields = disp_hyields; disp_pscr = disp_hscr;
+    disp_holder = disp_want; disp_hyields = disp_wyields; disp_hscr = s;
     disp_want = 0;
+    disp_show(s);
+    disp_arm();
 }
 
 // A task gives the display up, or dies having it, waiting under a game
-// for it, or asking for it
+// for it, parked, or asking for it. The holder's screen is forgotten once
+// another is shown; with nobody under it, a parked game has the display.
 void sys_display_drop(int id) {
+    struct task *t;
+    int k, s;
     if (!id) return;
     if (disp_want == id) disp_want = 0;
-    if (disp_prev == id) disp_prev = 0;
+    if (disp_prev == id) { disp_prev = 0; disp_forget(disp_pscr); }
+    k = 0;
+    while (k < disp_npark) { if (disp_park[k] == id) { disp_forget(disp_kscr[k]); disp_unpark(k); } else ++k; }
     if (disp_holder == id) {
-        disp_holder = disp_prev; disp_hyields = disp_pyields;
-        disp_prev = 0;
-        if (disp_holder) disp_nudge(disp_holder);
+        s = disp_hscr;
+        if (disp_prev) { disp_holder = disp_prev; disp_hyields = disp_pyields; disp_hscr = disp_pscr; disp_prev = 0; }
+        else {
+            disp_holder = 0;
+            if (disp_npark && (t = task_get(disp_park[0]))) {
+                disp_holder = disp_park[0]; disp_hyields = disp_kyields[0]; disp_hscr = disp_kscr[0];
+                disp_unpark(0);
+                TF_CLR(t, TF_PARKED);
+                sched_wake = 1;
+            }
+        }
+        if (disp_holder) { disp_show(disp_hscr); disp_forget(s); disp_nudge(disp_holder); }
     }
+    disp_arm();
+}
+
+// Each ms, while Alt+Tab is watched for (sched_tick): pressed, the game
+// parked and the display the desktop's again
+void sys_display_tick() {
+    struct task *t;
+    int k;
+    if (!disp_armed || !*(int *)C4IX_GUI_SWITCH) return;
+    *(int *)C4IX_GUI_SWITCH = 1;                    // taken: still watched for
+    if (disp_npark == DISP_NPARK || !disp_prev || !(t = task_get(disp_holder))) return;
+    k = disp_npark;
+    while (k > 0) {
+        disp_park[k] = disp_park[k - 1]; disp_kyields[k] = disp_kyields[k - 1]; disp_kscr[k] = disp_kscr[k - 1];
+        --k;
+    }
+    ++disp_npark;
+    disp_park[0] = disp_holder; disp_kyields[0] = disp_hyields; disp_kscr[0] = disp_hscr;
+    TF_SET(t, TF_PARKED);
+    disp_holder = disp_prev; disp_hyields = disp_pyields; disp_hscr = disp_pscr;
+    disp_prev = 0;
+    disp_show(disp_hscr);
+    disp_arm();
+    disp_nudge(disp_holder);
+    sched_wake = 1;
+}
+
+// RESUME: the holder, who gives way, gives way to parked game ID: 1 if it did
+static int disp_resume(int me, int id) {
+    struct task *t;
+    int k;
+    if (!id || disp_holder != me || disp_prev || !disp_hyields) return 0;
+    k = 0;
+    while (k < disp_npark && disp_park[k] != id) ++k;
+    if (k == disp_npark || !(t = task_get(id))) return 0;
+    disp_prev = disp_holder; disp_pyields = disp_hyields; disp_pscr = disp_hscr;
+    disp_holder = id; disp_hyields = disp_kyields[k]; disp_hscr = disp_kscr[k];
+    disp_unpark(k);
+    TF_CLR(t, TF_PARKED);
+    sched_wake = 1;
+    disp_show(disp_hscr);
+    disp_arm();
+    return 1;
 }
 
 // TAKE: 1 it is the caller's, 0 ask again soon, -1 no. STATE: 0 the
 // caller has it, 1 it has it and another asks, 2 it has not. YIELD: 1 it
 // passed to the one asking. GIVE: it goes back to who gave way, if anyone.
+// PARKED: the id of the FLAGS'th parked game (the last parked first), 0
+// past the last. RESUME:
+// 1 the display passed to parked game FLAGS.
 static int sys_display(struct task *t, int op, int flags) {
     int me;
     if (!t) return -1;
@@ -447,6 +1081,7 @@ static int sys_display(struct task *t, int op, int flags) {
     if (op == DISP_TAKE) {
         sched_softpin(t);
         if (!disp_holder || disp_holder == me) {
+            if (!disp_holder) disp_hscr = disp_shown;
             disp_holder = me; disp_hyields = flags & DISP_YIELDS;
             if (disp_want == me) disp_want = 0;
             return 1;
@@ -468,6 +1103,8 @@ static int sys_display(struct task *t, int op, int flags) {
         return 1;
     }
     if (op == DISP_GIVE) { sys_display_drop(me); return 0; }
+    if (op == DISP_PARKED) return flags >= 0 && flags < disp_npark ? disp_park[flags] : 0;
+    if (op == DISP_RESUME) return disp_resume(me, flags);
     return -1;
 }
 
@@ -479,14 +1116,53 @@ static int sys_display(struct task *t, int op, int flags) {
 // never a read or a write of someone else's memory by the kernel. (The
 // kernel's own calls to sys_write and the rest pass its own buffers, so
 // the checks are here and in sys_pmviolation, not in them.)
+// A futex (SYS_FUTEX, docs/c4ix-threads.md): 1 ADDR VAL, wait while the
+// word at ADDR is VAL -- 0 once woken, 1 if it already was not; 2 ADDR N,
+// wake N of the tasks waiting on ADDR (N < 1: all) -- how many. ADDR is
+// a user address, which names one word on the machine (one user window,
+// docs/c4ix-mmu.md 13). The test and the wait are one, under the lock,
+// so a wake between a thread's look and its wait is not lost: the word
+// has changed, and the wait returns at once.
+static int sys_futex(struct task *t, int op, int addr, int val) {
+    struct task *w;
+    int n;
+    if (op == 1) {
+        if (*(int *)addr != val || !sched_in_trap()) return 1;
+        t->fx_addr = addr;
+        t->wait_for = FX_WAIT;
+        t->wait_posix = 0;
+        task_state(t, TS_WAITING);
+        return 0;
+    }
+    if (op != 2) return -1;
+    n = 0;
+    w = task_head;
+    while (w && (val < 1 || n < val)) {
+        if (w->state == TS_WAITING && w->wait_for == FX_WAIT && w->fx_addr == addr) {
+            w->wait_for = 0;
+            w->sv_a = 0;
+            task_state(w, TS_READY);
+            sched_wake = 1;
+            w->woke = 1;
+            ++n;
+        }
+        w = w->next;
+    }
+    return n;
+}
+
 static int sys_args_ok(int num, int *args) {
     int k;
     if (!mmu_on) return 1;
     k = (int)args;
     if (!UARGS_OK(k)) return 0;
     switch (num) {
-    case SYS_WRITE:    return uaccess(args[1], args[2], 0);
-    case SYS_READ:     return uaccess(args[1], args[2], 1);
+    // a read or write's first step only: each step is checked as it comes
+    // (sys_steps), and one served whole has the rest checked there. Checked
+    // whole at each step, a read of 53 MB walked its 13,000 pages 416 times
+    case SYS_FUTEX:    return args[0] != 1 || uaccess(args[1], sizeof(int), 0);
+    case SYS_WRITE:    return uaccess(args[1], args[2] > SYS_STEP ? SYS_STEP : args[2], 0);
+    case SYS_READ:     return uaccess(args[1], args[2] > SYS_STEP ? SYS_STEP : args[2], 1);
     case SYS_OPEN:     return ustrlen((char *)args[0]) >= 0;
     case SYS_PIPE:     return uaccess(args[0], 2 * sizeof(int), 1);
     case SYS_TASKINFO: return uaccess(args[1], TASKINFO_WORDS * sizeof(int), 1);
@@ -507,6 +1183,22 @@ static int sys_args_ok(int num, int *args) {
     case SYS_EXECVE:   return ustrlen((char *)args[0]) >= 0 && uvecok((char **)args[1], -1) &&
                               uvecok((char **)args[2], -1);
     case SYS_EVWAIT:   return !args[1] || uaccess(args[1], 3 * sizeof(int), 0);
+    case SYS_MOUNT:    return ustrlen((char *)args[1]) >= 0;
+    case SYS_UMOUNT: case SYS_CHMOD:
+                       return ustrlen((char *)args[0]) >= 0;
+    case SYS_MKFS:     return !args[2] || ustrlen((char *)args[2]) >= 0;
+    case SYS_BLKIO:    return uaccess(args[2], (((args[0] >> 16) & 255) + 1) * 512, (args[0] & 256) ? 0 : 1);
+    case SYS_STATFS:   return ustrlen((char *)args[0]) >= 0 && uaccess(args[1], 7 * sizeof(int), 1);
+    case SYS_LSEEK64:  return uaccess(args[1], 2 * sizeof(int), 1);
+    case SYS_FMAP:     return uaccess(args[2], 3 * sizeof(int), 1);
+    case SYS_SENDTO:   return uaccess(args[1], 4 * sizeof(int), 0) && uaccess(((int *)args[1])[0], ((int *)args[1])[1], 0);
+    case SYS_RECVFROM: return uaccess(args[1], 5 * sizeof(int), 1) && uaccess(((int *)args[1])[0], ((int *)args[1])[1], 1);
+    case SYS_NETCTL:   return args[0] == 0 || args[0] == 3 ? uaccess(args[1], args[2] * sizeof(int), 1) : (args[0] != 2 || ustrlen((char *)args[1]) >= 0);
+    case SYS_ACCEPT:   return !args[1] || uaccess(args[1], 2 * sizeof(int), 1);
+    case SYS_SOCKINFO: return args[1] > 1 || uaccess(args[2], 2 * sizeof(int), 1);
+    case SYS_ALARM:    return !args[2] || uaccess(args[2], 2 * sizeof(int), 1);
+    case SYS_READLINK: return ustrlen((char *)args[0]) >= 0 && args[2] > 0 && uaccess(args[1], args[2], 1);
+    case SYS_POLL:     return args[1] <= 0 || args[1] > POLL_MAX || uaccess(args[0], args[1] * 3 * sizeof(int), 1);
     }
     return 1;
 }
@@ -514,13 +1206,33 @@ static int sys_args_ok(int num, int *args) {
 int sys_dispatch(int num, int *args) {
     struct task *t, *s;
     struct file *f;
+    c4off off;
+    int *w;
+    int fm_spb, fm_b, fm_dev, fm_d;     // SYS_FMAP's
+    int ns, nr;                         // the network's
+    struct vnode *nv;
 
     if ((t = sched_current())) ++t->nsyscalls;
     if (!sys_args_ok(num, args)) return -1;
 
     switch (num) {
-    case SYS_WRITE:    return sys_write(args[0], (char *)args[1], args[2]);
-    case SYS_READ:     return sys_read(args[0], (char *)args[1], args[2]);
+    case SYS_WRITE:    return sys_steps(t, args, 1);
+    case SYS_READ:     return sys_steps(t, args, 0);
+    // disks (docs/c4ix-ext2.md): block device args[0]'s ext2 at a path,
+    // read-only where args[2]; unmounted; made (block size, label); the
+    // counts of the disk a path is on; every change written; a mode
+    case SYS_MOUNT:    return vfs_mount(args[0], (char *)args[1], args[2]);
+    case SYS_UMOUNT:   return vfs_umount((char *)args[0]);
+    case SYS_MKFS:     return ext2_mkfs(args[0], args[1], (char *)args[2]);
+    case SYS_STATFS:   return vfs_statfs((char *)args[0], (int *)args[1]);
+    case SYS_SYNC:     return vfs_sync();
+    case SYS_CHMOD:    return vfs_chmod((char *)args[0], args[1]);
+    // the machine off (0) or restarted (1), once every task has gone
+    // (sched.c, sched_halt): every disk's changes written first
+    case SYS_SHUTDOWN: vfs_sync(); return sched_halt(args[0] ? 1 : 0, "shutdown");
+    // sectors of a device to (args[0] + 256) or from a buffer: install.c's
+    // MBR, boot loader and system partition
+    case SYS_BLKIO:    return blk_user(args[0] & 255, args[1], ((args[0] >> 16) & 255) + 1, (char *)args[2], (args[0] & 256) ? 1 : 0);
     case SYS_OPEN:     return sys_open((char *)args[0], args[1]);
     case SYS_CLOSE:    return sys_close(args[0]);
     case SYS_DUP:      return sys_dup(args[0]);
@@ -550,6 +1262,7 @@ int sys_dispatch(int num, int *args) {
             return f->vn->writers ? 0 : -1;
         }
         if (f->vn->type == VN_CONSOLE) return con_poll() ? 1 : 0;
+        if (f->vn->type == VN_SOCK) return net_avail(f->vn->host);
         if (f->vn->type == VN_RAMFILE || f->vn->type == VN_PROC) return f->vn->size > f->pos ? f->vn->size - f->pos : -1;
         return 1;
     case SYS_INTR:     return sched_intr_below(task_get(args[0]));
@@ -576,13 +1289,122 @@ int sys_dispatch(int num, int *args) {
     // end is allowed, and a write there leaves zeros in the gap.
     case SYS_LSEEK:
         if (!t || !(f = fd_get(t, args[0])) || (f->vn->type != VN_RAMFILE && f->vn->type != VN_PROC)) return -1;
-        if (args[2] == 0) num = args[1];
-        else if (args[2] == 1) num = f->pos + args[1];
-        else if (args[2] == 2) num = f->vn->size + args[1];
+        if (args[2] == 0) off = args[1];
+        else if (args[2] == 1) off = f->pos + args[1];
+        else if (args[2] == 2) off = VN_END(f->vn) + args[1];
         else return -1;
-        if (num < 0) return -1;
-        f->pos = num;
-        return num;
+        // past what a word holds (a 32-bit build's 2 GB): lseek64's to say
+        if (off < 0 || (sizeof(int) == 4 && off > 0x7FFFFFFF)) return -1;
+        f->pos = off;
+        return (int)off;
+    // the network (net.c): sockets as fds
+    case SYS_SOCKET:
+        if (!t || (ns = net_socket(args[0])) < 0) return -1;
+        if (!(nv = vfs_socket(ns))) { net_close(ns); return -1; }
+        // args[1] C4IX_O_NONBLOCK: its connect, reads and writes do not wait
+        if ((nr = fd_open_vnode(t, nv, C4IX_O_RDWR | (args[1] & C4IX_O_NONBLOCK))) < 0) net_close(ns);
+        return nr;
+    case SYS_BIND: case SYS_SENDTO: case SYS_RECVFROM:
+        if (!t || !(f = fd_get(t, args[0])) || f->vn->type != VN_SOCK) return -1;
+        if (num == SYS_BIND) return net_bind(f->vn->host, args[1]);
+        if (num == SYS_SENDTO) return net_sendto(f->vn->host, (int *)args[1]);
+        // a datagram, or a wait for one (as a pipe's reader waits) until the deadline
+        w = (int *)args[1];
+        while ((nr = net_recvfrom(f->vn->host, w)) == NET_AGAIN) {
+            if (w[4] < 0 || (w[4] && __time() - w[4] >= 0)) return -2;
+            if (sys_block(f->vn, w[4])) return 0;      // trap path: restarting
+            if (!(f = fd_get(t, args[0])) || f->vn->type != VN_SOCK) return -1;
+        }
+        return nr;
+    case SYS_NETCTL:   return net_ctl(args[0], args[1], args[2]);
+    // TCP (net.c)
+    case SYS_CONNECT: case SYS_LISTEN: case SYS_ACCEPT: case SYS_SHUTSOCK:
+        if (!t || !(f = fd_get(t, args[0])) || f->vn->type != VN_SOCK) return -1;
+        if (num == SYS_LISTEN) return net_listen(f->vn->host, args[1]);
+        if (num == SYS_SHUTSOCK) return net_shutdown(f->vn->host);
+        if (num == SYS_CONNECT) {
+            // the handshake, waited for a ms at a time; or, on a socket that
+            // does not wait, begun (or asked after): NET_INPROGRESS until it
+            // is done, and poll's POLL_OUT (or POLL_ERR) says when
+            while ((nr = net_connect(f->vn->host, args[1], args[2])) == NET_AGAIN) {
+                if (f->flags & C4IX_O_NONBLOCK) return NET_INPROGRESS;
+                if (sys_nap(1)) return 0;         // trap path: restarting
+                if (!(f = fd_get(t, args[0])) || f->vn->type != VN_SOCK) return -1;
+            }
+            return nr;
+        }
+        // the next connection made, waited for as a pipe's reader waits
+        while ((ns = net_accept(f->vn->host, (int *)args[1])) == NET_AGAIN) {
+            if (f->flags & C4IX_O_NONBLOCK) return -1;
+            if (sys_block(f->vn, 0)) return 0;    // trap path: restarting
+            if (!(f = fd_get(t, args[0])) || f->vn->type != VN_SOCK) return -1;
+        }
+        if (ns < 0) return -1;
+        if (!(nv = vfs_socket(ns))) { net_close(ns); return -1; }
+        // args[2] C4IX_O_NONBLOCK: its reads and writes do not wait (accept4's SOCK_NONBLOCK)
+        if ((nr = fd_open_vnode(t, nv, C4IX_O_RDWR | (args[2] & C4IX_O_NONBLOCK))) < 0) net_close(ns);
+        return nr;
+    case SYS_POLL:
+        if (!t || args[1] < 0 || args[1] > POLL_MAX) return -1;
+        return sys_poll(t, (int *)args[0], args[1], args[2]);
+    // a socket's addresses and state (net.c net_sockinfo)
+    case SYS_SOCKINFO:
+        if (!t || !(f = fd_get(t, args[0])) || f->vn->type != VN_SOCK) return -1;
+        return net_sockinfo(f->vn->host, args[1], (int *)args[2]);
+    // alarm and setitimer (sched.c sched_alarm): a thread's is its
+    // program's, its group leader's
+    case SYS_ALARM:
+        if (!t) return -1;
+        return sched_alarm((t->tflags & TF_THREAD) ? (struct task *)t->vfparent : t, args[0], args[1], (int *)args[2]);
+    case SYS_READLINK: return sys_readlink((char *)args[0], (char *)args[1], args[2]);
+    // fcntl's few, Linux's numbers (c4ix.h SYS_FCNTL)
+    case SYS_FCNTL:
+        if (!t || !(f = fd_get(t, args[0]))) return -1;
+        if (args[1] == 3) return f->flags & (3 | C4IX_O_NONBLOCK | C4IX_O_APPEND);
+        if (args[1] == 4) {
+            f->flags = (f->flags & ~(C4IX_O_NONBLOCK | C4IX_O_APPEND)) | (args[2] & (C4IX_O_NONBLOCK | C4IX_O_APPEND));
+            return 0;
+        }
+        if (args[1] == 1) return FDT(t)->fdcloexec[args[0]] ? 1 : 0;
+        if (args[1] == 2) { FDT(t)->fdcloexec[args[0]] = args[2] & 1; return 0; }
+        if (args[1] == 0) {
+            nr = args[2] < 0 ? 0 : args[2];
+            while (nr < FD_MAX && fd_get(t, nr)) ++nr;
+            return nr < FD_MAX ? fd_dup2(t, args[0], nr) : -1;
+        }
+        return -1;
+    // where a disk's file keeps a block (c4ix.h SYS_FMAP)
+    case SYS_FMAP:
+        if (!t || !(f = fd_get(t, args[0])) || !f->vn->e2) return -1;
+        fm_b = ext2_fmap(f->vn->e2, f->vn->e2ino, args[1], &fm_spb);
+        if (fm_b < 0) return -1;
+        fm_dev = ext2_dev(f->vn->e2);
+        if ((fm_d = blk_disk(fm_dev)) < 0) return -1;
+        w = (int *)args[2];
+        w[0] = fm_d; w[1] = fm_b ? blk_start(fm_dev) + fm_b * fm_spb : 0; w[2] = fm_spb;
+        return fm_b ? 1 : 0;
+    // the same, its offset in two words (docs/c4ix-lfs.md): a disk's file
+    // past 2 GB, with C4IX_LFS; without, an offset a word holds
+    case SYS_LSEEK64:
+        if (!t || !(f = fd_get(t, args[0])) || (f->vn->type != VN_RAMFILE && f->vn->type != VN_PROC)) return -1;
+        w = (int *)args[1];
+#ifdef C4IX_LFS
+        off = ((c4off)w[1] << 32) | ((c4off)w[0] & 0xFFFFFFFFll);
+#else
+        if (w[1] != (w[0] < 0 ? 0 - 1 : 0)) return -1;
+        off = w[0];
+#endif
+        if (args[2] == 1) off = off + f->pos;
+        else if (args[2] == 2) off = off + VN_END(f->vn);
+        else if (args[2] != 0) return -1;
+        if (off < 0) return -1;
+        f->pos = off;
+#ifdef C4IX_LFS
+        w[0] = (int)(off & 0xFFFFFFFFll); w[1] = (int)(off >> 32);
+#else
+        w[0] = off; w[1] = 0;
+#endif
+        return 0;
     case SYS_FTRUNCATE:
         if (!t || !(f = fd_get(t, args[0])) || (f->flags & 3) == C4IX_O_RDONLY) return -1;
         return vfs_truncate(f->vn, args[1]);
@@ -609,7 +1431,7 @@ int sys_dispatch(int num, int *args) {
         return 0;
     case SYS_CLOEXEC:
         if (!t || !fd_get(t, args[0])) return -1;
-        t->fdcloexec[args[0]] = args[1] ? 1 : 0;
+        FDT(t)->fdcloexec[args[0]] = args[1] ? 1 : 0;
         return 0;
     // Sleep for args[0] milliseconds. In a trap it is a state change, the
     // same one C4KE's OP_USER_SLEEP makes (c4ke.c): park on the clock and
@@ -651,6 +1473,25 @@ int sys_dispatch(int num, int *args) {
     // Freed with the task if it does not free it itself (task.c)
     case SYS_SBRK:     return task_ualloc(t, args[0]);
     case SYS_EXIT:     task_exit(args[0]); return 0;
+    // Threads (task.c task_thread, docs/c4ix-threads.md): 1 START ARG, a
+    // thread of this task's group running START(ARG): its id; 2 CODE, this
+    // thread ends alone, CODE its join's (SYS_WAIT); 3, this task's id;
+    // 4 V, this thread's word (its TLS), 5 reads it, 6 the address user
+    // mode reads it at (loader.c loader_tls_slot)
+    case SYS_THREAD:
+        if (args[0] == 1) { s = task_thread(t, args[1], args[2]); return s ? s->id : -1; }
+        if (args[0] == 2) {
+            if (!(t->tflags & TF_THREAD)) return -1;
+            t->thread_alone = 1;
+            task_exit(args[1]);
+            return 0;
+        }
+        if (args[0] == 3) return t->id;
+        if (args[0] == 4) { t->tls = args[1]; loader_tls_slot(); return 0; }
+        if (args[0] == 5) return t->tls;
+        if (args[0] == 6) return loader_tls_slot();     // where user mode reads its tls
+        return -1;
+    case SYS_FUTEX: return sys_futex(t, args[0], args[1], args[2]);
     case SYS_SPAWN:
         sched_next_stack_words = (t && t->spawn_stack) ? t->spawn_stack / sizeof(int) : 0;
         s = task_spawn((char *)args[0], args[1], args[2]);
@@ -956,6 +1797,9 @@ void sys_pmviolation(int op, int *sp, int *returnpc, int *a) {
     // free(), and what they do not free goes with the task (task.c).
     case C4IX_OP_MALC: *a = task_ualloc(t, sp[0]); return;
     case C4IX_OP_FREE: task_ufree(sp[0]); *a = 0; return;
+    // realloc(sp[1], sp[0]), as c4m runs it unprotected: on the same
+    // blocks, so the moved block stays the task's (task.c)
+    case C4IX_OP_RALC: *a = task_urealloc(t, sp[1], sp[0]); return;
     // install_trap_handler: every trap of every task would go to this
     // one. Only a kernel does that -- C4KE's c4ke.c4r started as a
     // program, say, which then took the machine and wrote through its

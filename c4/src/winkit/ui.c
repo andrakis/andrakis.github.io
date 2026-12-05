@@ -109,11 +109,14 @@ void ui_button(int x, int y, int w, int h, char *label, int pressed, int deflt) 
     d_text(x + (w - lw) / 2 + (pressed ? 1 : 0), y + (h - 12) / 2 + (pressed ? 1 : 0), C_DARK, F_SANS, label);
 }
 
+// The flat look's thumb: the shadow colour on the light grey track; on a
+// dark scheme's track, which is the shadow colour itself, a mid grey
+static int thumb_rgb() { return C_WHITE == 0xffffff ? C_SHADOW : 0x6e7178; }
 // A vertical scroll bar: arrows at both ends, a thumb sized to what is
 // visible. Nothing to scroll draws it disabled.
 void ui_scrollbar(int x, int y, int h, int total, int visible, int top) {
     int track, th, ty;
-    d_rect(x, y, 16, h, 0xe0e0e0);
+    d_rect(x, y, 16, h, C_WHITE == 0xffffff ? 0xe0e0e0 : C_SHADOW);   // the track: light grey, or a dark scheme's shadow
     if (ui_style != S_FLAT) {
         d_rect(x, y, 16, 16, C_FACE); d_bevel(x, y, 16, 16, B_RAISED);
         d_rect(x, y + h - 16, 16, 16, C_FACE); d_bevel(x, y + h - 16, 16, 16, B_RAISED);
@@ -127,7 +130,7 @@ void ui_scrollbar(int x, int y, int h, int total, int visible, int top) {
     th = (track * visible) / total;
     if (th < 10) th = 10;
     ty = y + 16 + ((track - th) * top) / (total - visible);
-    if (ui_style == S_FLAT) { d_rect(x + 4, ty + 1, 8, th - 2, C_SHADOW); return; }
+    if (ui_style == S_FLAT) { d_rect(x + 4, ty + 1, 8, th - 2, thumb_rgb()); return; }
     d_rect(x, ty, 16, th, C_FACE);
     d_bevel(x, ty, 16, th, B_RAISED);
 }
@@ -163,7 +166,7 @@ void ui_scroll_end() { sd_on = 0; sr_on = 0; sp_on = 0; }
 // on their side. LEFT is the first column shown of TOTAL, VISIBLE at once.
 void ui_hscrollbar(int x, int y, int w, int total, int visible, int left) {
     int track, tw, tx;
-    d_rect(x, y, w, 16, 0xe0e0e0);
+    d_rect(x, y, w, 16, C_WHITE == 0xffffff ? 0xe0e0e0 : C_SHADOW);
     if (ui_style != S_FLAT) {
         d_rect(x, y, 16, 16, C_FACE); d_bevel(x, y, 16, 16, B_RAISED);
         d_rect(x + w - 16, y, 16, 16, C_FACE); d_bevel(x + w - 16, y, 16, 16, B_RAISED);
@@ -177,7 +180,7 @@ void ui_hscrollbar(int x, int y, int w, int total, int visible, int left) {
     tw = (track * visible) / total;
     if (tw < 10) tw = 10;
     tx = x + 16 + ((track - tw) * left) / (total - visible);
-    if (ui_style == S_FLAT) { d_rect(tx + 1, y + 4, tw - 2, 8, C_SHADOW); return; }
+    if (ui_style == S_FLAT) { d_rect(tx + 1, y + 4, tw - 2, 8, thumb_rgb()); return; }
     d_rect(tx, y, tw, 16, C_FACE);
     d_bevel(tx, y, tw, 16, B_RAISED);
 }
@@ -397,6 +400,100 @@ void ui_check(int x, int y, char *label, int on) {
         while (k < 7) { d_rect(x + 3 + k, y + (k < 2 ? 5 + k : 9 - k), 2, 2, ui_style == S_FLAT ? C_TITLE : C_DARK); ++k; }
     }
     d_text(x + 18, y, C_DARK, F_SANS, label);
+}
+
+// ---- a dropdown ------------------------------------------------------------------
+
+void ui_drop(int x, int y, int w, struct ui_drop *d) {
+    int k;
+    d_rect(x, y, w, 22, C_WHITE);
+    if (ui_style == S_FLAT) d_recto(x, y, w, 22, d->open ? C_TITLE : C_SHADOW);
+    else d_bevel(x, y, w, 22, B_SUNKEN);
+    if (d->sel >= 0 && d->sel < d->n) d_text(x + 5, y + 5, C_DARK, F_SANS, d->items[d->sel]);
+    d_rect(x + w - 20, y + 2, 18, 18, C_FACE);
+    d_bevel(x + w - 20, y + 2, 18, 18, d->open ? B_PRESSED : B_RAISED);
+    k = 0;
+    while (k < 4) { d_rect(x + w - 15 + k, y + 9 + k, 8 - 2 * k, 1, C_DARK); ++k; }
+}
+// the list's top: under the box, or over it
+static int drop_top(int y, struct ui_drop *d) { return d->up ? y - d->n * 18 - 4 : y + 22; }
+void ui_drop_list(int x, int y, int w, struct ui_drop *d) {
+    int k, t;
+    if (!d->open) return;
+    t = drop_top(y, d);
+    d_rect(x, t, w, d->n * 18 + 4, C_WHITE);
+    d_recto(x, t, w, d->n * 18 + 4, C_DARK);
+    k = 0;
+    while (k < d->n) {
+        if (k == d->hover) d_rect(x + 2, t + 2 + k * 18, w - 4, 18, C_SEL);
+        d_text(x + 6, t + 5 + k * 18, k == d->hover ? C_WHITE : C_DARK, F_SANS, d->items[k]);
+        ++k;
+    }
+}
+int ui_drop_mouse(int ev, int px, int py, int x, int y, int w, struct ui_drop *d) {
+    int k, t;
+    if (d->open) {
+        t = drop_top(y, d);
+        if (ui_hit(px, py, x, t + 2, w, d->n * 18)) {
+            k = (py - t - 2) / 18;
+            if (k >= d->n) k = d->n - 1;
+            d->hover = k;
+            if (ev != E_DOWN && ev != E_UP) return 1;
+            if (ev == E_UP && k == d->sel) return 1;    // the press that opened it, let go over the chosen
+            d->open = 0;
+            if (k != d->sel) { d->sel = k; return 2; }
+            return 1;
+        }
+        if (ev == E_DOWN) { d->open = 0; return ui_hit(px, py, x, y, w, 22); }
+        return ev == E_MOVE ? 0 : 1;
+    }
+    if (ev == E_DOWN && ui_hit(px, py, x, y, w, 22)) { d->open = 1; d->hover = d->sel; return 1; }
+    return 0;
+}
+// the open list's mark, or the choice of a shut one, moved by D
+static void k_drop_move(struct ui_drop *d, int dir) {
+    if (d->open) {
+        d->hover = d->hover + dir;
+        if (d->hover < 0) d->hover = 0;
+        if (d->hover >= d->n) d->hover = d->n - 1;
+    } else {
+        d->sel = d->sel + dir;
+        if (d->sel < 0) d->sel = 0;
+        if (d->sel >= d->n) d->sel = d->n - 1;
+    }
+}
+int ui_drop_key(struct ui_drop *d, int code) {
+    if (code == KEY_ESC && d->open) { d->open = 0; return 1; }
+    if (code == KEY_ENTER) {
+        if (!d->open) { d->open = 1; d->hover = d->sel; return 1; }
+        d->open = 0;
+        if (d->hover != d->sel && d->hover >= 0) { d->sel = d->hover; return 2; }
+        return 1;
+    }
+    if (code == KEY_UP || code == KEY_DOWN) {
+        k_drop_move(d, code == KEY_UP ? 0 - 1 : 1);
+        if (!d->open) return 2;
+        return 1;
+    }
+    return 0;
+}
+
+// ---- a field that checks what is typed ----------------------------------------------
+
+void ui_field_bad(int x, int y, int w) {
+    d_recto(x, y, w, 22, 0xd03030);
+    d_recto(x + 1, y + 1, w - 2, 20, 0xd03030);
+}
+int ui_numfield_key(char *text, int max, int *caret, int code, int ch, int mods) {
+    if (ch >= 32 && (ch < '0' || ch > '9') && !(mods & M_CTRL)) return 0;
+    return ui_field_key(text, max, caret, code, ch, mods);
+}
+int ui_num_ok(char *text, int lo, int hi) {
+    int v, k;
+    if (!text[0]) return 0;
+    v = 0; k = 0;
+    while (text[k]) { if (text[k] < '0' || text[k] > '9' || k > 8) return 0; v = v * 10 + text[k] - '0'; ++k; }
+    return v >= lo && v <= hi;
 }
 
 // ---- a splitter ------------------------------------------------------------------

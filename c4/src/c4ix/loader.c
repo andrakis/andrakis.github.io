@@ -149,9 +149,27 @@ static int mod_in(int fd, struct vnode *vn, int off, char *dst, int n) {
 
 // Read and relocate one image. Returns 1 and fills M; its buf stays
 // allocated until the caller has linked it.
+// a program asked for by its name on the boot drive (c4ix-sh.c4r,
+// c4sc.c4r: what init, the desktop's terminal and cc name) where / is a
+// disk (init --root): /bin/sh, /bin/c4sc into OUT. 1 if PATH is such a name
+static int loader_alias(char *path, char *out) {
+    int n, k, s;
+    n = 0;
+    while (path[n]) { if (path[n] == '/') return 0; ++n; }
+    if (n < 5 || n > 60 || path[n - 4] != '.' || path[n - 3] != 'c' || path[n - 2] != '4' || path[n - 1] != 'r') return 0;
+    s = 0;
+    if (n > 9 && path[0] == 'c' && path[1] == '4' && path[2] == 'i' && path[3] == 'x' && path[4] == '-') s = 5;
+    memcpy(out, "/bin/", 5);
+    k = 5;
+    while (s < n - 4) { out[k] = path[s]; ++k; ++s; }
+    out[k] = 0;
+    return 1;
+}
+
 static int mod_read(char *path, struct c4r_mod *m) {
     char *buf, *p, *data;
     char hdr[80];
+    char alias[72];
     int *code;
     int fd, n, total, hlen, rest;
     int entry, codelen, datalen, patchlen, symlen, conslen, deslen, memsz;
@@ -168,6 +186,11 @@ static int mod_read(char *path, struct c4r_mod *m) {
     // moment ago, ran the disk's own hello.c4r instead.
     vn = vfs_lookup(path);
     if (vn && vn->type != VN_RAMFILE) vn = 0;
+    // / on a disk: the boot drive's name for a program is /bin's
+    if (!vn && vfs_rootdev >= 0 && loader_alias(path, alias)) {
+        vn = vfs_lookup(alias);
+        if (vn && vn->type != VN_RAMFILE) vn = 0;
+    }
     if (!vn && (fd = open(path, 0)) >= 0) {
         // The host says nothing of a file's size, so it is read twice:
         // a chunk at a time to count it, then into allocations just that
@@ -723,10 +746,29 @@ int c4r_load(char *path, struct c4r_image *img) {
 // The running task changes: point each shared library's __c4_dbase at
 // the incoming task's copy of its data. The scheduler calls this at
 // every switch; a task that uses no -fpic library costs one test.
+// Threads' TLS (docs/c4ix-threads.md): a word each task has (tls, set
+// by SYS_THREAD 4), kept where user mode reads it without a syscall --
+// a CPU-local window's slot under SMP, as a shared library's __c4_dbase
+// is, so that two CPUs running two threads each see their own. Made
+// when first asked for (SYS_THREAD 6), and the asker's set then; every
+// switch after sets the incoming task's.
+static int tls_slot;
+int loader_tls_slot() {
+    struct task *t;
+    if (!tls_slot) {
+        if (smp_ncpu > 1) tls_slot = smp_slot_alloc();
+        else tls_slot = mmu_on ? mmu_slot() : (int)kmem_alloc(sizeof(int));
+    }
+    if (tls_slot && (t = sched_current())) *(int *)tls_slot = t->tls;
+    // user mode reads a CPU window's slot where it is, a slot page's at its user address
+    return smp_ncpu < 2 && mmu_on && tls_slot ? mmu_uva(tls_slot) : tls_slot;
+}
+
 void loader_switch(struct task *t) {
     int *l;
     int k;
     mmu_switch(t);                // and its address space (mmu.c)
+    if (tls_slot && t) *(int *)tls_slot = t->tls;
     if (!t || !t->img_libs) return;
     l = (int *)t->img_libs;
     k = 0;
@@ -746,6 +788,8 @@ struct task *task_spawn_priv(char *path, int argc, int argv, int privs) {
     char *name;
     int i;
 
+    // /proc/self/exe: the spawner's own image (sys_exe)
+    if ((name = sys_exe(path))) path = name;
     loader_uva = mmu_on && privs == PRIV_USER;
     i = c4r_load(path, &img);
     loader_uva = 0;
@@ -777,6 +821,7 @@ struct task *task_spawn_priv(char *path, int argc, int argv, int privs) {
     t->img_libs = img.libs;
     t->img_nlibs = img.nlibs;
     t->img_bytes = img.bytes;
+    t->exe = (int)sys_abspath(path);   // for /proc/self/exe (sys_exe)
     t->privs = privs;
     TF_PUT(t, TF_USER, privs == PRIV_USER);
     // Under the MMU: argv in its own memory (init's is the kernel's), what

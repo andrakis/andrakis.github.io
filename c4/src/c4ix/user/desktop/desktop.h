@@ -31,7 +31,9 @@ enum { TASK_H = 30, SIGINT = 2, SIGTERM = 15 };
 
 // window kinds (the kit's icons have the same numbers)
 enum { K_TERM = 1, K_ABOUT = 2, K_FILES = 3, K_TASKS = 4, K_NOTE = 5, K_CALC = 6,
-       K_MSG = 7, K_INPUT = 8, K_EDIT = 9, K_SETTINGS = 10, K_CLOCK = 11, N_KINDS = 12 };
+       K_MSG = 7, K_INPUT = 8, K_EDIT = 9, K_SETTINGS = 10, K_CLOCK = 11, K_VMS = 13, N_KINDS = 14 };
+// __c4_info's bit for c4pc's hypervisor (Machines; docs/c4pc-hypervisor.md)
+enum { C4I_HV_BIT = 0x400000 };       // the hypervisor's control C4IX (a guest's is 0x800000: c4pc's C4I_HVG)
 
 // dialog results reach the window that asked through its answer hook
 enum { A_NONE = 0, A_DELETE = 1, A_RENAME = 2, A_NEWDIR = 3, A_OPEN = 4, A_SAVEAS = 5,
@@ -91,6 +93,16 @@ void tasks_mouse(struct win *w, int ev, int x, int y, int cw, int ch);
 void tasks_key(struct win *w, int code, int ch, int mods);
 void tasks_tick(struct win *w);
 void tasks_answer(struct win *w, int action, int yes);
+
+// ---- machines.c: Machines, the hypervisor's machines (c4pc --hv) ----
+int machines_before_power(char *cmd);     // Shut Down / Restart with guests running: 1 if Machines took it
+int  machines_open();
+void machines_draw(struct win *w, int ox, int oy, int cw, int ch, int focused);
+void machines_mouse(struct win *w, int ev, int x, int y, int cw, int ch);
+void machines_key(struct win *w, int code, int ch, int mods);
+void machines_tick(struct win *w);
+void machines_answer(struct win *w, int action, int yes);
+void machines_command(struct win *w, int menu, int item);   // View: Proxmox's look or VMware's
 
 int  note_open(char *path);       // the kit's Notepad, as the Text Editor
 
@@ -169,12 +181,15 @@ void theme_set_font(int face, int size);
 // the screen's size (Settings): one of the sizes offered, asked of the
 // display at once and when the desktop starts, and remembered with the rest
 int  display_count();
+int  display_modes();              // 1: the sizes are the screen's own modes (c4pc), chosen with Apply
 char *display_name(int i);         // "800x600"
 int  display_cur();                // the one in use
 void display_set(int i);
 
 // ---- wall.c: the desktop's picture ----
 int  wall_load(char *path);
+int  wall_pick();                             // the picture for this desktop and screen shape
 int  wall_draw(int x, int y, int w, int h);   // 0: no picture, fill with C_DESK
 int  wall_shown();
 void wall_resize();                           // the screen changed size: the tiles again
+int  desk_ring_words();                       // shell.c: the display ring's command half, in words

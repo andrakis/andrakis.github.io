@@ -108,6 +108,7 @@ node libjs/tests/test-sheap.mjs  || fail=1
 node libjs/tests/test-sswap.mjs  || fail=1   # the swap pages on threads (sswap.js)
 node libjs/tests/test-gui.mjs    || fail=1
 node libjs/tests/test-snd.mjs    || fail=1   # the sound card: a sample in one write (PCM_START), whoever else is playing; the OPL3 mode a program leaves on
+node libjs/tests/test-net.mjs    || fail=1   # the network card (net.js): three on a hub of BroadcastChannels, its registers, the MAC filter, drops
 node libjs/tests/test-shared.mjs || fail=1
 node libjs/tests/test-rom.mjs    || fail=1
 node libjs/tests/test-unpack.mjs || fail=1   # a file made from its package when opened: pak0.pak from quake106.zip (QUAKE_AS_ZIP=1)
@@ -418,6 +419,77 @@ if echo "$out" | sed -n '/^lseek: set/,/unixtest: done/p' | cmp -s - src/c4ix/li
     ok "unixtest: vfork, execve, waitpid, lseek, fstat, links and truncate"
 else bad "unixtest: vfork, execve, waitpid, lseek, fstat, links and truncate"
      echo "$out" | sed -n '/^lseek: set/,/unixtest: done/p' | diff - src/c4ix/libc/tests/unixtest.txt | head -10; fi
+# ... and without the MMU, where a trap's frame is on the task's own stack:
+# a signal it sends itself is delivered in that trap (c4ke.c)
+out=$(printf 'unixtest\nexit\n' | \
+      timeout 300 node libjs/cli.js -m 64 -c 1000000000 -d $IMAGES/disk $IMAGES/c4ix32.c4r 2>/dev/null)
+if echo "$out" | sed -n '/^lseek: set/,/unixtest: done/p' | cmp -s - src/c4ix/libc/tests/unixtest.txt; then
+    ok "unixtest without the MMU: signals, alarm, /dev/null, /proc/self/exe"
+else bad "unixtest without the MMU: signals, alarm, /dev/null, /proc/self/exe"
+     echo "$out" | sed -n '/^lseek: set/,/unixtest: done/p' | diff - src/c4ix/libc/tests/unixtest.txt | head -10; fi
+
+# BSD sockets in libc (N5, docs/c4pc-network.md), over loopback: TCP with
+# a child that echoes, connect's and bind's errors, a connect that does
+# not wait with poll and SO_ERROR, select, SO_RCVTIMEO, UDP connected and
+# not, ICMP echo, fcntl and FD_CLOEXEC across an exec, getaddrinfo and the
+# rest of the names. What nettest prints, line by line, is
+# src/c4ix/libc/tests/nettest.txt.
+out=$(printf 'nettest\nexit\n' | \
+      timeout 300 $LIBJS -m 64 -c 4000000000 -d $IMAGES/disk $IMAGES/c4ix32.c4r 2>/dev/null)
+if echo "$out" | sed -n '/^htons 0x1234/,/nettest: done/p' | cmp -s - src/c4ix/libc/tests/nettest.txt; then
+    ok "nettest: BSD sockets over loopback, and the names"
+else bad "nettest: BSD sockets over loopback, and the names"
+     echo "$out" | sed -n '/^htons 0x1234/,/nettest: done/p' | diff - src/c4ix/libc/tests/nettest.txt | head -10; fi
+
+# Busybox's network applets (docs/busybox-port.md), over loopback: what
+# src/tests/bbport/bbnet.sh checks, with the MMU and without -- httpd
+# re-execs itself for each connection from a vfork child, which runs in
+# its parent's space
+for m in --mmu ""; do
+    if [ -n "$m" ]; then w="with the MMU"; else w="without the MMU"; fi
+    if out=$(IMAGES=$IMAGES LIBJS="node libjs/cli.js" bash src/tests/bbport/bbnet.sh $m); then
+        ok "busybox $w: httpd to wget, nc both ways, telnet, ping, nslookup over loopback"
+    else bad "busybox $w: httpd to wget, nc both ways, telnet, ping, nslookup over loopback"
+         echo "$out" | grep FAILED; fi
+done
+
+# Threads (docs/c4ix-threads.md): threadtest's checks, printed by its first
+# thread after the others are joined, line by line as threadtest.txt has
+# them, and the 200 lines four threads print at once, every one whole.
+out=$(printf 'threadtest\nexit\n' | timeout 300 $LIBJS -m 64 -c 2000000000 -d $IMAGES/disk $IMAGES/c4ix32.c4r 2>/dev/null)
+if echo "$out" | grep -a '^threadtest:' | cmp -s - src/c4ix/tests/threadtest.txt &&
+   [ "$(echo "$out" | grep -ac -E '^storm [0-3] [0-9]+ abcdefghij$')" = 200 ]; then
+    ok "threadtest: threads, a mutex, a condition, printf from four at once, group exit"
+else bad "threadtest: threads, a mutex, a condition, printf from four at once, group exit"
+     echo "$out" | grep -a '^threadtest:' | diff - src/c4ix/tests/threadtest.txt | head -10
+     echo "  storm lines whole: $(echo "$out" | grep -ac -E '^storm [0-3] [0-9]+ abcdefghij$') of 200"; fi
+
+# pthreads in libc: pthread.h's names, errno each thread's own, a FILE from
+# four threads at once (pthreadtest.txt), and the 200 lines four print at
+# once through printf, every one whole
+out=$(printf 'pthreadtest\nexit\n' | timeout 300 $LIBJS -m 64 -c 2000000000 -d $IMAGES/disk $IMAGES/c4ix32.c4r 2>/dev/null)
+if echo "$out" | grep -a '^pthreadtest:' | cmp -s - src/c4ix/libc/tests/pthreadtest.txt &&
+   [ "$(echo "$out" | grep -ac -E '^pstorm [0-3] [0-9]+ xyz$')" = 200 ]; then
+    ok "pthreadtest: pthread.h, errno per thread, FILEs from four threads"
+else bad "pthreadtest: pthread.h, errno per thread, FILEs from four threads"
+     echo "$out" | grep -a '^pthreadtest:' | diff - src/c4ix/libc/tests/pthreadtest.txt | head -10
+     echo "  pstorm lines whole: $(echo "$out" | grep -ac -E '^pstorm [0-3] [0-9]+ xyz$') of 200"; fi
+
+# hload against httpd on loopback (docs/c4pc-network.md): two threads,
+# four connections kept alive (the requests' CR LF heads read to their
+# empty line, not to the client's end), then HEADs, a connection each;
+# then connections made by a uconnect that waits (-B, not the poll for
+# POLL_OUT), and connects to a port nobody listens on, each refused; then
+# 40 connections, more than the 64 sockets hold with httpd's on loopback:
+# those without a socket wait while the thread reads the others' answers
+out=$(printf 'httpd -d -q /bin\nhload -n 40 -c 4 -t 2 -q -k http://localhost/hello\nhload -n 20 -c 2 -t 2 -q -i http://localhost/hello\nhload -n 12 -c 3 -q -B http://localhost/hello\nhload -n 6 -c 2 -q http://localhost:81/hello\nhload -n 60 -c 40 -q http://localhost/hello\nexit\n' |
+      timeout 300 $LIBJS -m 64 -c 6000000000 -d $IMAGES/disk $IMAGES/c4ix32.c4r 2>/dev/null)
+h=$(echo "$out" | grep -a -E '^(Server Software|Document Length|Complete requests|Failed requests|   \(Connect|Connections made|Keep-Alive requests):' | tr -s ' ' | tr '\n' '|')
+hl=$(stat -c %s $IMAGES/disk/c4ix-hello.c4r)
+if [ "$h" = "Server Software: c4ix-httpd|Document Length: $hl bytes|Complete requests: 40|Failed requests: 0|Connections made: 4|Keep-Alive requests: 36|Server Software: c4ix-httpd|Document Length: 0 bytes|Complete requests: 20|Failed requests: 0|Connections made: 20|Server Software: c4ix-httpd|Document Length: $hl bytes|Complete requests: 12|Failed requests: 0|Connections made: 12|Server Software: (none)|Document Length: 0 bytes|Complete requests: 0|Failed requests: 6| (Connect: 6, Write: 0, Receive: 0, Length: 0, Exceptions: 0)|Connections made: 0|Server Software: c4ix-httpd|Document Length: $hl bytes|Complete requests: 60|Failed requests: 0|Connections made: 60|" ]; then
+    ok "hload: httpd's answers on loopback, kept alive and not, from two threads, connects waited for and refused, more connections than sockets"
+else bad "hload: httpd's answers on loopback, kept alive and not, from two threads, connects waited for and refused, more connections than sockets"
+     echo "  $h"; fi
 }
 
 # The sound card (snd-device.js). Its AdLib, opl.js, is DOSBox's dbopl

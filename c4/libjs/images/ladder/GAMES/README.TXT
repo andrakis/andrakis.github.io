@@ -40,6 +40,12 @@ Duke Nukem 3D (1.3D, 1.4, Atomic 1.5)
     Start: grin, Full Games (Uploads) > Duke Nukem 3D, or
     \GAMES\DUKE3D\DUKE3D -home
 
+Shadow Warrior (registered 1.2)
+    Needs: SW.GRP
+    In: A:\SW (the Uploads folder /home/sw)
+    Start: grin, Full Games (Uploads) > Shadow Warrior, or
+    \GAMES\SW\SW -home
+
 Quake (registered)
     Needs: PAK1.PAK
     Also, if you have it: PAK0.PAK

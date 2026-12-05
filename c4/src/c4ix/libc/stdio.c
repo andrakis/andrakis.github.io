@@ -43,6 +43,8 @@ static FILE *file_new(int fd, int flags) {
     f->pos = 0;
     f->len = 0;
     f->ungot = -1;
+    // its lock: malloc's memory is not zeroed without the MMU
+    f->lk = 0; f->lkown = 0; f->lkdep = 0;
     return f;
 }
 
@@ -60,7 +62,34 @@ static int file_buf(FILE *f) {
     return 1;
 }
 
-int fflush(FILE *f) {
+
+// ---- threads (docs/c4ix-threads.md) ----
+//
+// A FILE's calls are one thread's at a time: a recursive lock in each,
+// whose owner is the thread's block (the first thread's is 1), so that a
+// call inside another -- vfprintf's fputc, fclose's fflush -- takes it
+// again. Nothing is locked until the program makes a thread.
+int *__c4ix_tb();
+int __c4ix_threads();
+void umutex_lock(int *m);
+void umutex_unlock(int *m);
+static int stdio_me() { int *tb; tb = __c4ix_tb(); return tb ? (int)tb : 1; }
+static void stdio_lock(FILE *f) {
+    int me;
+    if (!__c4ix_threads()) return;
+    me = stdio_me();
+    if (f->lkown == me) { ++f->lkdep; return; }
+    umutex_lock(&f->lk);
+    f->lkown = me;
+    f->lkdep = 1;
+}
+static void stdio_unlock(FILE *f) {
+    if (!__c4ix_threads() || f->lkown != stdio_me()) return;
+    if (--f->lkdep == 0) { f->lkown = 0; umutex_unlock(&f->lk); }
+}
+
+
+static int fflush__u(FILE *f) {
     int n, w;
     if (!f) { fflush(stdout); fflush(stderr); return 0; }
     if (!(f->flags & __F_DIRTY)) return 0;
@@ -76,7 +105,7 @@ int fflush(FILE *f) {
     return 0;
 }
 
-int fputc(int c, FILE *f) {
+static int fputc__u(int c, FILE *f) {
     char one[2];
     if (!(f->flags & __F_WRITE)) { f->flags = f->flags | __F_ERR; errno = EBADF; return EOF; }
     if (f->flags & __F_UNBUF) {
@@ -115,20 +144,20 @@ static int file_write(FILE *f, char *s, int n) {
     return n;
 }
 
-int fputs(char *s, FILE *f) { return file_write(f, s, strlen(s)) == EOF ? EOF : 1; }
+static int fputs__u(char *s, FILE *f) { return file_write(f, s, strlen(s)) == EOF ? EOF : 1; }
 
-int puts(char *s) {
+static int puts__u(char *s) {
     if (file_write(stdout, s, strlen(s)) == EOF) return EOF;
     return fputc(10, stdout) == EOF ? EOF : 1;
 }
 
-int fwrite(char *p, int size, int n, FILE *f) {
+static int fwrite__u(char *p, int size, int n, FILE *f) {
     if (size <= 0 || n <= 0) return 0;
     if (file_write(f, p, size * n) == EOF) return 0;
     return n;
 }
 
-int fgetc(FILE *f) {
+static int fgetc__u(FILE *f) {
     int c;
     if (f->ungot >= 0) { c = f->ungot; f->ungot = -1; return c; }
     if (!(f->flags & __F_READ)) { f->flags = f->flags | __F_ERR; errno = EBADF; return EOF; }
@@ -138,7 +167,7 @@ int fgetc(FILE *f) {
     if ((f->flags & __F_DIRTY) && fflush(f) == EOF) return EOF;
     if (f->pos >= f->len) {
         if (!file_buf(f)) return EOF;
-        f->len = uread(f->fd, f->buf, BUFSIZ);
+        f->len = read(f->fd, f->buf, BUFSIZ);
         f->pos = 0;
         if (f->len <= 0) {
             if (f->len < 0) f->flags = f->flags | __F_ERR;
@@ -153,14 +182,14 @@ int fgetc(FILE *f) {
 int getc(FILE *f) { return fgetc(f); }
 int getchar() { return fgetc(stdin); }
 
-int ungetc(int c, FILE *f) {
+static int ungetc__u(int c, FILE *f) {
     if (c == EOF || f->ungot >= 0) return EOF;
     f->ungot = c & 255;
     f->flags = f->flags & ~__F_EOF;
     return c & 255;
 }
 
-char *fgets(char *s, int n, FILE *f) {
+static char *fgets__u(char *s, int n, FILE *f) {
     int i, c;
     if (n <= 0) return 0;
     i = 0;
@@ -175,7 +204,7 @@ char *fgets(char *s, int n, FILE *f) {
 }
 
 // a line of any length into *LINE (grown as needed); its length, or -1
-int getline(char **line, int *cap, FILE *f) {
+static int getline__u(char **line, int *cap, FILE *f) {
     int n, c;
     char *nb;
     if (!*line || *cap <= 0) { *cap = 128; if (!(*line = malloc(*cap))) return -1; }
@@ -193,7 +222,7 @@ int getline(char **line, int *cap, FILE *f) {
     return n ? n : -1;
 }
 
-int fread(char *p, int size, int n, FILE *f) {
+static int fread__u(char *p, int size, int n, FILE *f) {
     int total, got, k, c;
     if (size <= 0 || n <= 0) return 0;
     if ((f->flags & __F_DIRTY) && fflush(f) == EOF) return 0;
@@ -213,7 +242,7 @@ int fread(char *p, int size, int n, FILE *f) {
         }
         if (!(f->flags & __F_READ) || (f->flags & __F_EOF)) break;
         if (total - got >= BUFSIZ && f != stdin) {
-            k = uread(f->fd, p + got, total - got);
+            k = read(f->fd, p + got, total - got);
             if (k <= 0) { f->flags = f->flags | (k < 0 ? __F_ERR | __F_EOF : __F_EOF); break; }
             got = got + k;
             continue;
@@ -225,7 +254,7 @@ int fread(char *p, int size, int n, FILE *f) {
 }
 
 // The descriptor's place, less what was read ahead, or plus what waits
-long ftell(FILE *f) {
+static long ftell__u(FILE *f) {
     int at;
     if ((at = lseek(f->fd, 0, SEEK_CUR)) < 0) return -1;
     if (f->flags & __F_DIRTY) return at + f->pos;
@@ -234,7 +263,7 @@ long ftell(FILE *f) {
     return at;
 }
 
-int fseek(FILE *f, long off, int whence) {
+static int fseek__u(FILE *f, long off, int whence) {
     if (fflush(f) == EOF) return -1;
     if (whence == SEEK_CUR) {
         off = off - (f->len - f->pos);
@@ -248,7 +277,7 @@ int fseek(FILE *f, long off, int whence) {
     return 0;
 }
 
-void rewind(FILE *f) {
+static void rewind__u(FILE *f) {
     fseek(f, 0, SEEK_SET);
     f->flags = f->flags & ~__F_ERR;
 }
@@ -447,7 +476,7 @@ static int scan_core(struct src *r, char *fmt, int *ap) {
     return done;
 }
 
-int vfscanf(FILE *f, char *fmt, int *ap) {
+static int vfscanf__u(FILE *f, char *fmt, int *ap) {
     struct src r;
     r.f = f; r.s = 0; r.n = 0;
     return scan_core(&r, fmt, ap);
@@ -499,7 +528,7 @@ int ferror(FILE *f) { return (f->flags & __F_ERR) != 0; }
 void clearerr(FILE *f) { f->flags = f->flags & ~(__F_EOF | __F_ERR); }
 int fileno(FILE *f) { return f->fd; }
 
-int setvbuf(FILE *f, char *buf, int mode, int size) {
+static int setvbuf__u(FILE *f, char *buf, int mode, int size) {
     f->flags = f->flags & ~(__F_LINE | __F_UNBUF);
     if (mode == _IONBF) f->flags = f->flags | __F_UNBUF;
     else if (mode == _IOLBF) f->flags = f->flags | __F_LINE;
@@ -532,7 +561,7 @@ FILE *fdopen(int fd, char *mode) {
     return file_new(fd, ff);
 }
 
-int fclose(FILE *f) {
+static int fclose__u(FILE *f) {
     int r;
     if (!f) return EOF;
     r = fflush(f);
@@ -568,13 +597,24 @@ static char *conv_digits = "0123456789abcdef";
 static char *conv_DIGITS = "0123456789ABCDEF";
 
 // one integer conversion
-static void fmt_int(struct sink *k, unsigned int v, int neg, int base, int upper, int left, int zero,
+// hi is the high word of a 32-bit target's long long (%lld), else 0:
+// while it is not 0 the number is divided in 16-bit pieces, as a word
+// holds at most 32 bits there
+static void fmt_int(struct sink *k, unsigned int hi, unsigned int v, int neg, int base, int upper, int left, int zero,
                     int plus, int space, int alt, int width, int prec) {
     char tmp[40];
     char *dig;
     int n, len, pad, signch, prefix;
+    unsigned int r, q1, t;
     dig = upper ? conv_DIGITS : conv_digits;
     n = 0;
+    while (hi) {
+        r = hi % base; hi = hi / base;
+        t = (r << 16) | (v >> 16); q1 = t / base; r = t % base;
+        t = (r << 16) | (v & 0xFFFF);
+        v = (q1 << 16) | (t / base);
+        tmp[n++] = dig[t % base];
+    }
     while (v) { tmp[n++] = dig[v % base]; v = v / base; }
     if (prec < 0) prec = 1;
     len = n > prec ? n : prec;
@@ -611,7 +651,7 @@ static void fmt_fp(struct sink *k, unsigned int hi, unsigned int lo, int conv, i
 }
 
 static int fmt_core(struct sink *k, char *fmt, int *ap) {
-    int left, zero, plus, space, alt, width, prec, c, v, n;
+    int left, zero, plus, space, alt, width, prec, c, v, n, ll;
     unsigned int hi, lo;
     char *s;
     while ((c = *fmt++)) {
@@ -635,20 +675,33 @@ static int fmt_core(struct sink *k, char *fmt, int *ap) {
             if (*fmt == '*') { prec = va_arg(ap, int); ++fmt; if (prec < 0) prec = -1; }
             else while (*fmt >= '0' && *fmt <= '9') { prec = prec * 10 + (*fmt - '0'); ++fmt; }
         }
-        // every length is one word on this machine
-        while (*fmt == 'h' || *fmt == 'l' || *fmt == 'z' || *fmt == 'j' || *fmt == 't' || *fmt == 'L' || *fmt == 'q') ++fmt;
+        // every length is one word on this machine, but a long long (ll,
+        // q) on a 32-bit one: two words, the high one first, as c4lc
+        // pushes it (c4lc-design 14.7)
+        ll = 0;
+        while (*fmt == 'h' || *fmt == 'l' || *fmt == 'z' || *fmt == 'j' || *fmt == 't' || *fmt == 'L' || *fmt == 'q') {
+            if (*fmt == 'q' || (*fmt == 'l' && fmt[1] == 'l')) ll = sizeof(int) == 4;
+            ++fmt;
+        }
         c = *fmt++;
+        hi = 0;
+        if (ll && (c == 'd' || c == 'i' || c == 'u' || c == 'x' || c == 'X' || c == 'o')) hi = va_arg(ap, unsigned int);
         if (c == 'd' || c == 'i') {
             v = va_arg(ap, int);
-            if (v < 0) fmt_int(k, -(unsigned int)v, 1, 10, 0, left, zero, plus, space, 0, width, prec);
-            else fmt_int(k, v, 0, 10, 0, left, zero, plus, space, 0, width, prec);
-        } else if (c == 'u') fmt_int(k, va_arg(ap, unsigned int), 0, 10, 0, left, zero, 0, 0, 0, width, prec);
-        else if (c == 'x' || c == 'X') fmt_int(k, va_arg(ap, unsigned int), 0, 16, c == 'X', left, zero, 0, 0, alt, width, prec);
-        else if (c == 'o') fmt_int(k, va_arg(ap, unsigned int), 0, 8, 0, left, zero, 0, 0, alt, width, prec);
+            if (ll) {
+                lo = v;
+                if ((int)hi < 0) { hi = ~hi; lo = -lo; if (lo == 0) ++hi; fmt_int(k, hi, lo, 1, 10, 0, left, zero, plus, space, 0, width, prec); }
+                else fmt_int(k, hi, lo, 0, 10, 0, left, zero, plus, space, 0, width, prec);
+            }
+            else if (v < 0) fmt_int(k, 0, -(unsigned int)v, 1, 10, 0, left, zero, plus, space, 0, width, prec);
+            else fmt_int(k, 0, v, 0, 10, 0, left, zero, plus, space, 0, width, prec);
+        } else if (c == 'u') fmt_int(k, hi, va_arg(ap, unsigned int), 0, 10, 0, left, zero, 0, 0, 0, width, prec);
+        else if (c == 'x' || c == 'X') fmt_int(k, hi, va_arg(ap, unsigned int), 0, 16, c == 'X', left, zero, 0, 0, alt, width, prec);
+        else if (c == 'o') fmt_int(k, hi, va_arg(ap, unsigned int), 0, 8, 0, left, zero, 0, 0, alt, width, prec);
         else if (c == 'p') {
             // glibc's: %#x of the pointer, or (nil) -- what c4m's PRTF prints
             v = va_arg(ap, int);
-            if (v) fmt_int(k, v, 0, 16, 0, left, zero, 0, 0, 1, width, prec);
+            if (v) fmt_int(k, 0, v, 0, 16, 0, left, zero, 0, 0, 1, width, prec);
             else {
                 s = "(nil)";
                 if (!left) sink_pad(k, ' ', width - 5);
@@ -683,7 +736,7 @@ static int fmt_core(struct sink *k, char *fmt, int *ap) {
     return k->n;
 }
 
-int vfprintf(FILE *f, char *fmt, int *ap) {
+static int vfprintf__u(FILE *f, char *fmt, int *ap) {
     struct sink k;
     k.f = f; k.s = 0; k.cap = 0; k.n = 0;
     fmt_core(&k, fmt, ap);
@@ -734,6 +787,26 @@ int sprintf(char *s, char *fmt, ...) {
     return n;
 }
 
+// a new block holding what FMT makes: its length, or -1
+int vasprintf(char **out, char *fmt, int *ap) {
+    char one[4];
+    int n;
+    n = vsnprintf(one, 1, fmt, ap);
+    if (n < 0 || !(*out = malloc(n + 1))) { *out = 0; return -1; }
+    return vsnprintf(*out, n + 1, fmt, ap);
+}
+
+int asprintf(char **out, char *fmt, ...) {
+    va_list ap;
+    va_list walk;
+    int n;
+    va_start(ap, fmt);
+    walk = ap;
+    n = vasprintf(out, fmt, walk);
+    va_end(ap);
+    return n;
+}
+
 int snprintf(char *s, int cap, char *fmt, ...) {
     va_list ap;
     va_list walk;
@@ -761,4 +834,143 @@ int dprintf(int fd, char *fmt, ...) {
 void perror(char *s) {
     if (s && *s) fprintf(stderr, "%s: %s\n", s, strerror(errno));
     else fprintf(stderr, "%s\n", strerror(errno));
+}
+
+// ---- the FILE calls, each under its FILE's lock (threads, above) ----
+
+int fflush(FILE *f) {
+    int r;
+    if (!f) return fflush__u(f);       // every FILE: each locked in its own call
+    stdio_lock(f);
+    r = fflush__u(f);
+    stdio_unlock(f);
+    return r;
+}
+
+int fputc(int c, FILE *f) {
+    int r;
+    stdio_lock(f);
+    r = fputc__u(c, f);
+    stdio_unlock(f);
+    return r;
+}
+
+int fputs(char *s, FILE *f) {
+    int r;
+    stdio_lock(f);
+    r = fputs__u(s, f);
+    stdio_unlock(f);
+    return r;
+}
+
+int puts(char *s) {
+    int r;
+    stdio_lock(stdout);
+    r = puts__u(s);
+    stdio_unlock(stdout);
+    return r;
+}
+
+int fwrite(char *p, int size, int n, FILE *f) {
+    int r;
+    stdio_lock(f);
+    r = fwrite__u(p, size, n, f);
+    stdio_unlock(f);
+    return r;
+}
+
+int fgetc(FILE *f) {
+    int r;
+    stdio_lock(f);
+    r = fgetc__u(f);
+    stdio_unlock(f);
+    return r;
+}
+
+int ungetc(int c, FILE *f) {
+    int r;
+    stdio_lock(f);
+    r = ungetc__u(c, f);
+    stdio_unlock(f);
+    return r;
+}
+
+char *fgets(char *s, int n, FILE *f) {
+    char *r;
+    stdio_lock(f);
+    r = fgets__u(s, n, f);
+    stdio_unlock(f);
+    return r;
+}
+
+int getline(char **line, int *cap, FILE *f) {
+    int r;
+    stdio_lock(f);
+    r = getline__u(line, cap, f);
+    stdio_unlock(f);
+    return r;
+}
+
+int fread(char *p, int size, int n, FILE *f) {
+    int r;
+    stdio_lock(f);
+    r = fread__u(p, size, n, f);
+    stdio_unlock(f);
+    return r;
+}
+
+long ftell(FILE *f) {
+    long r;
+    stdio_lock(f);
+    r = ftell__u(f);
+    stdio_unlock(f);
+    return r;
+}
+
+int fseek(FILE *f, long off, int whence) {
+    int r;
+    stdio_lock(f);
+    r = fseek__u(f, off, whence);
+    stdio_unlock(f);
+    return r;
+}
+
+void rewind(FILE *f) {
+    stdio_lock(f);
+    rewind__u(f);
+    stdio_unlock(f);
+}
+
+int vfscanf(FILE *f, char *fmt, int *ap) {
+    int r;
+    stdio_lock(f);
+    r = vfscanf__u(f, fmt, ap);
+    stdio_unlock(f);
+    return r;
+}
+
+int setvbuf(FILE *f, char *buf, int mode, int size) {
+    int r;
+    stdio_lock(f);
+    r = setvbuf__u(f, buf, mode, size);
+    stdio_unlock(f);
+    return r;
+}
+
+int fclose(FILE *f) {
+    int r;
+    if (!f) return EOF;
+    stdio_lock(f);
+    r = fclose__u(f);
+    // a FILE of fopen's is gone, and its lock with it
+    if (f == stdin || f == stdout || f == stderr) stdio_unlock(f);
+    return r;
+}
+
+int vfprintf(FILE *f, char *fmt, int *ap) {
+    int r;
+    stdio_lock(f);
+    r = vfprintf__u(f, fmt, ap);
+    stdio_unlock(f);
+    return r;
 }

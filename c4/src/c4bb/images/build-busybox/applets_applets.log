@@ -1,0 +1,4 @@
+;;   tree: folded 49 - inlined 0 - spliced 0 ( 0 with an exit label) - dropped 29 functions
+;; c4opt: 0 -> 0 instructions in 1 rounds
+;;   fold 0  mul->shl 0  adj0 0  jmp-next 0  threaded 0  dead 0  tail 0  fused 0
+;; c4lc: third_party/busybox/applets/applets.c - 26464 bytes - src/c4bb/images/build-busybox/applets_applets.c4o

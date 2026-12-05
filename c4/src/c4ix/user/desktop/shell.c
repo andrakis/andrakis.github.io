@@ -13,7 +13,7 @@
 #define printf uprintf
 #include "wkgui.h"
 
-enum { START_W = 200, N_ICONS = 6 };
+enum { START_W = 200, N_ICONS = 8, K_INSTALL = 0 - 9, T_HV = 9 };
 // the sound card's master volume (libjs/guest/snd.h), written here and
 // not through snd.c: the desktop is linked whole by the host's Makefile
 // too, without the card's functions
@@ -41,16 +41,58 @@ static int cur_sort;               // Files' order: SORT_* * 2, plus 1 for desce
 static int cur_tree = 180;         // Files' folder tree: its width (its splitter)
 // The sizes offered: the window kit lays itself out at any of them, and
 // the page scales the display to its pane. 640x480 still fits Settings,
-// the Go menu and the desktop's icons.
-enum { N_SIZES = 3 };
-static int size_w[N_SIZES] = { 640, 800, 1024 }, size_h[N_SIZES] = { 480, 600, 768 };
-static char *size_names[N_SIZES] = { "640x480", "800x600", "1024x768" };
+// the Go menu and the desktop's icons. Where the display has modes of its
+// own (c4pc on a PC: VMware's SVGA II, the BGA), the sizes offered are
+// those, and the screen is put in the one chosen (GUI_MODE), the desktop
+// drawn its size, pixel for pixel; the first choice is the mode the screen
+// is in.
+enum { MAX_SIZES = 32, SIZE_NAME = 12 };
+static int size_w[MAX_SIZES], size_h[MAX_SIZES];
+static char size_names[MAX_SIZES * SIZE_NAME];
+static int n_sizes, has_modes;
 static int cur_size;
+
+static void sizes_init() {
+    int v, i, cur;
+    n_sizes = 0; cur = 0 - 1;
+    if (*(int *)GUI_CAPS & GUI_CAP_MODES) {
+        while (n_sizes < MAX_SIZES) {
+            *(int *)GUI_MODEIX = n_sizes;
+            v = *(int *)GUI_MODEWH;
+            if (!v) break;
+            size_w[n_sizes] = (v >> 16) & 0xffff; size_h[n_sizes] = v & 0xffff;
+            ++n_sizes;
+        }
+        v = *(int *)GUI_MODE;
+        i = 0;
+        while (i < n_sizes) { if (size_w[i] == ((v >> 16) & 0xffff) && size_h[i] == (v & 0xffff)) cur = i; ++i; }
+    }
+    has_modes = n_sizes > 0;
+    if (!has_modes) {
+        n_sizes = 3;
+        size_w[0] = 640; size_h[0] = 480; size_w[1] = 800; size_h[1] = 600; size_w[2] = 1024; size_h[2] = 768;
+        cur = 1;
+    } else if (cur < 0) cur = 0;
+    i = 0;
+    while (i < n_sizes) {
+        ui_num(size_names + i * SIZE_NAME, size_w[i]);
+        ui_cat(size_names + i * SIZE_NAME, "x");
+        ui_num(size_names + i * SIZE_NAME + ui_len(size_names + i * SIZE_NAME), size_h[i]);
+        ++i;
+    }
+    cur_size = cur;
+}
+// the screen in the size chosen, where it has modes
+static void mode_apply() {
+    if (has_modes) *(int *)GUI_MODE = (size_w[cur_size] << 16) | size_h[cur_size];
+}
 static int cur_vol, cur_mute;      // the volume, 0-100 as the tray shows it, and muted
 static int cur_font, cur_fsize;    // the interface's face and size (the kit's, wk_font_use)
 
 static void theme_init() {
-    cur_scheme = T_MODERN; cur_bg = 0 - 1; cur_wall = 1; cur_saver = 1; cur_wait = 5; wk.style = S_FLAT;
+    // the hypervisor's control C4IX looks its own (Settings can change it)
+    cur_scheme = (__c4_info() & C4I_HV_BIT) ? T_HV : T_MODERN;
+    cur_bg = 0 - 1; cur_wall = 1; cur_saver = 1; cur_wait = 5; wk.style = S_FLAT;
     cur_size = 1; cur_vol = 100; cur_mute = 0; cur_font = 0; cur_fsize = 1;
 }
 static void theme_apply() { wk_scheme_use(cur_scheme, cur_bg); wk_font_use(cur_font, cur_fsize); }
@@ -105,7 +147,7 @@ static void theme_load() {
             k = cfg_num(cfg + i + 4, &v);
             cfg_num(cfg + i + 5 + k, &h);
             k = 0;
-            while (k < N_SIZES) { if (size_w[k] == v && size_h[k] == h) cur_size = k; ++k; }
+            while (k < n_sizes) { if (size_w[k] == v && size_h[k] == h) cur_size = k; ++k; }
         }
         if (cfg[i] == 'v' && cfg[i + 1] == 'o' && cfg[i + 2] == 'l' && cfg[i + 3] == ' ') { cfg_num(cfg + i + 4, &v); if (v >= 0 && v <= 100) cur_vol = v; }
         if (cfg[i] == 'm' && cfg[i + 1] == 'u' && cfg[i + 4] == ' ') { cfg_num(cfg + i + 5, &v); cur_mute = v != 0; }
@@ -195,12 +237,14 @@ void theme_set_font(int face, int size) {
 
 // The screen's size: asked of the display now (the page sizes its canvas,
 // the kit lays the windows out again, the picture is stretched to it)
-int display_count() { return N_SIZES; }
-char *display_name(int i) { return i >= 0 && i < N_SIZES ? size_names[i] : ""; }
+int display_count() { return n_sizes; }
+int display_modes() { return has_modes; }
+char *display_name(int i) { return i >= 0 && i < n_sizes ? size_names + i * SIZE_NAME : ""; }
 int display_cur() { return cur_size; }
 void display_set(int i) {
-    if (i < 0 || i >= N_SIZES) return;
+    if (i < 0 || i >= n_sizes) return;
     cur_size = i;
+    mode_apply();
     theme_save();
     if (wk.sw != size_w[i] || wk.sh != size_h[i]) wk_screen(size_w[i], size_h[i]);
     wk_redraw_all();
@@ -225,29 +269,178 @@ void saver_preview() {
 
 // ---- the desktop: its picture, and its icons ----------------------------------------
 
-static char *icon_labels[N_ICONS] = { "Filesystem", "Terminal", "Text Editor", "IDE", "Calculator", "System Monitor" };
-static int icon_kinds[N_ICONS] = { 0, K_TERM, K_NOTE, K_EDIT, K_CALC, K_TASKS };
+static char *icon_labels[N_ICONS] = { "Filesystem", "Terminal", "Text Editor", "IDE", "Calculator", "System Monitor", "Machines", "Install C4IX" };
+static int icon_kinds[N_ICONS] = { 0, K_TERM, K_NOTE, K_EDIT, K_CALC, K_TASKS, K_VMS, K_INSTALL };
+// the icons shown: Install C4IX's only where it can be (installable)
+static int n_icons = N_ICONS - 2;
 
+// is one of BUF's lines WANT
+static int has_line(char *buf, char *want) {
+    char *p;
+    int k;
+    p = buf;
+    while (*p) {
+        k = 0;
+        while (want[k] && p[k] == want[k]) ++k;
+        if (!want[k] && (p[k] == 10 || p[k] == 13 || !p[k])) return 1;
+        while (*p && *p != 10) ++p;
+        if (*p) ++p;
+    }
+    return 0;
+}
+// VMware's clipboard, as c4pc's VMware drive has it (src/c4pc/pc/vmware.c):
+// its file clipboard is the host's text, and clipboard.set written is
+// the host's from then on. The drive is the one whose N:.c4pc-drive says
+// "kind vmware"; it is written as persist writes drive 1, by the disk's
+// registers (uioperm under the MMU).
+enum { VD_FD = 0x124, VD_WNAME = 0x178, VD_WADDR = 0x17c, VD_WLEN = 0x180, VD_WCLOSE = 0x184,
+       VD_C4I_MMU = 0x80000, VD_LAST = 4096, VD_MAX = 65536 };
+static int vmw_n = 0 - 2;              // its drive: -2 not looked for yet, -1 none
+static char vmw_last[VD_LAST];         // the host's text last seen (or set from here)
+static int vmw_last_n;
+static char vmw_buf[VD_MAX];
+static int vmw_find() {
+    char name[16], buf[256];
+    int k, n;
+    if (vmw_n != 0 - 2) return vmw_n;
+    vmw_n = 0 - 1;
+    k = 2;
+    while (k < 10 && vmw_n < 0) {
+        name[0] = '0' + k; name[1] = ':'; ustrcpy(name + 2, ".c4pc-drive");
+        if ((n = uslurp(name, buf, 256)) > 0 && has_line(buf, "kind vmware")) vmw_n = k;
+        ++k;
+    }
+    return vmw_n;
+}
+static void vmw_seen(char *s, int n) {
+    if (n > VD_LAST) n = VD_LAST;
+    memcpy(vmw_last, s, n);
+    vmw_last_n = n;
+}
+static int vmw_push(char *s, int n) {
+    char name[24];
+    int fd;
+    name[0] = '0' + vmw_n; name[1] = ':'; ustrcpy(name + 2, "clipboard.set");
+    *(int *)VD_WNAME = (int)name;
+    fd = *(int *)VD_WNAME;
+    if (fd < 0) return 0;
+    if (n > 0) { *(int *)VD_FD = fd; *(int *)VD_WADDR = (int)s; *(int *)VD_WLEN = n; }
+    *(int *)VD_WCLOSE = fd;
+    vmw_seen(s, n);                    // the host has it now: not taken back as new
+    return 1;
+}
+static int vmw_pull(char **s, int *n) {
+    char name[24];
+    int k, i, j;
+    name[0] = '0' + vmw_n; name[1] = ':'; ustrcpy(name + 2, "clipboard");
+    if ((k = uslurp(name, vmw_buf, VD_MAX - 1)) <= 0) return 0;     // the host's has nothing
+    i = 0; j = 0;                      // a Windows host's CR LF, LF
+    while (i < k) { if (vmw_buf[i] != 13) { vmw_buf[j] = vmw_buf[i]; ++j; } ++i; }
+    k = j;
+    if (k == vmw_last_n || (k > VD_LAST && vmw_last_n == VD_LAST))
+        if (!memcmp(vmw_buf, vmw_last, k < VD_LAST ? k : VD_LAST)) return 0;
+    vmw_seen(vmw_buf, k);
+    *s = vmw_buf;
+    *n = k;
+    return 1;
+}
+static void vmw_clip_init() {
+    if (vmw_find() < 0) return;
+    if (__c4_info() & VD_C4I_MMU) uioperm(UIOPERM_DEV);
+    wk_clip_host.push = vmw_push;
+    wk_clip_host.pull = vmw_pull;
+}
+
+// / on a disk (booted from an install): nothing to install or upgrade
+static int root_on_disk() {
+    char buf[512];
+    int k, n;
+    if ((n = uslurp("/proc/mounts", buf, 512)) > 0) {
+        k = 0;
+        while (k + 7 < n) { if (!memcmp(buf + k, " / ext2", 7)) return 1; ++k; }
+    }
+    return 0;
+}
+// booted from c4pc's disc: a CD drive whose label is C4PC (N:.c4pc-drive)
+static int on_disc() {
+    char name[16], buf[512];
+    int k, n;
+    k = 2;
+    while (k < 10) {
+        name[0] = '0' + k; name[1] = ':'; ustrcpy(name + 2, ".c4pc-drive");
+        if ((n = uslurp(name, buf, 512)) > 0 && has_line(buf, "label C4PC")) return 1;
+        ++k;
+    }
+    return 0;
+}
+// the first disk has a partition 1 (/proc/disks: "hd0p1 SECTORS rw ...")
+static int has_hd0p1() {
+    char buf[512];
+    int k, n;
+    if ((n = uslurp("/proc/disks", buf, 511)) <= 0) return 0;
+    buf[n] = 0;
+    k = 0;
+    while (k + 6 < n) { if (!memcmp(buf + k, "hd0p1 ", 6)) return 1; ++k; }
+    return 0;
+}
+// an installed C4IX on hd0 to bring up to the system running (install -u,
+// which checks it is one): booted from c4pc's disc, or a guest of the
+// hypervisor (no CD needed there), and / not on a disk
+static int upgradable() {
+    if (root_on_disk() || !has_hd0p1()) return 0;
+    return (__c4_info() & 0x800000) || on_disc();
+}
+// Booted from c4pc's disc (a CD drive whose label is C4PC: N:.c4pc-drive),
+// and / not on a disk already: install (src/c4ix/user/install.c) can be run
+static int installable() {
+    char buf[512];
+    int k, n;
+    if (root_on_disk()) return 0;
+    // a guest of c4pc's hypervisor with a disk: install needs no CD there
+    // (the hypervisor's window is a device's: uioperm first, under the MMU)
+    if ((__c4_info() & 0x800000) && (n = uslurp("/proc/disks", buf, 511)) > 0) {
+        buf[n] = 0;
+        // a disk with a partition already has it: install has been
+        k = 0;
+        while (k + 6 < n) { if (!memcmp(buf + k, "hd0p1 ", 6)) return 0; ++k; }
+        if (!memcmp(buf, "hd0 ", 4)) return 1;
+    }
+    return on_disc();
+}
+
+// the icons' labels: the scheme's light colour, or white where that is
+// dark (the Hypervisor scheme's is its bevels' 0x45474d, unreadable there)
+static int label_rgb() {
+    int c;
+    c = C_LIGHT;
+    if (((c >> 16) & 255) + ((c >> 8) & 255) + (c & 255) < 384) return 0xffffff;
+    return c;
+}
 static void icon(int x, int y, char *label, int kind) {
     int lw;
     if (kind == 0) {                               // Filesystem
         gui_rect(x + 10, y, 28, 20, C_FACE); d_bevel(x + 10, y, 28, 20, B_RAISED);
         gui_rect(x + 13, y + 3, 22, 14, 0x008080);
         gui_rect(x + 8, y + 22, 32, 8, C_FACE); d_bevel(x + 8, y + 22, 32, 8, B_RAISED);
+    } else if (kind == K_INSTALL) {                // a disk, and an arrow down onto it
+        gui_rect(x + 9, y + 18, 30, 12, C_FACE); d_bevel(x + 9, y + 18, 30, 12, B_RAISED);
+        gui_rect(x + 31, y + 23, 4, 2, 0x00a000);
+        gui_rect(x + 21, y, 6, 10, 0x2050c0);
+        gui_rect(x + 17, y + 10, 14, 2, 0x2050c0); gui_rect(x + 19, y + 12, 10, 2, 0x2050c0); gui_rect(x + 21, y + 14, 6, 2, 0x2050c0);
     } else if (kind == K_TERM) {
         gui_rect(x + 8, y, 32, 26, C_FACE); d_bevel(x + 8, y, 32, 26, B_RAISED);
-        gui_rect(x + 11, y + 3, 26, 18, C_DARK);
+        gui_rect(x + 11, y + 3, 26, 18, 0x000000);
         gui_text2(x + 13, y + 5, 0xc0c0c0, 10, F_MONO, 0, ">_", 2);
         gui_rect(x + 12, y + 28, 24, 3, C_FACE);
     } else {
-        gui_rect(x + 14, y + 4, 20, 24, C_WHITE); gui_recto(x + 14, y + 4, 20, 24, C_SHADOW);
+        gui_rect(x + 14, y + 4, 20, 24, 0xffffff); gui_recto(x + 14, y + 4, 20, 24, C_SHADOW);
         if (kind == K_NOTE) { gui_rect(x + 17, y + 10, 14, 1, 0x4060c0); gui_rect(x + 17, y + 14, 14, 1, 0x4060c0); gui_rect(x + 17, y + 18, 10, 1, 0x4060c0); }
         else d_icon(kind, x + 16, y + 8);
     }
     lw = ui_len(label) * 6;
     // over the picture, a shadow to read it by
     if (wall_shown()) d_text(x + 25 - lw / 2, y + 37, 0x000000, F_SANS, label);
-    d_text(x + 24 - lw / 2, y + 36, C_LIGHT, F_SANS, label);
+    d_text(x + 24 - lw / 2, y + 36, label_rgb(), F_SANS, label);
 }
 
 // under the windows: the picture (or the colour, when only the damage is
@@ -256,7 +449,7 @@ static void desktop(int x, int y, int w, int h) {
     int k;
     if (!wall_draw(x, y, w, h) && wk_part) gui_rect(x, y, w, h, C_DESK);
     k = 0;
-    while (k < N_ICONS) {
+    while (k < n_icons) {
         // an icon's label is centred under it and can be wider than it
         if (wk_in_damage(0, 14 + k * 72, 80, 52)) icon(18, 14 + k * 72, icon_labels[k], icon_kinds[k]);
         ++k;
@@ -274,9 +467,11 @@ enum { M_GO, M_GAMES, M_GROUPS, N_MENUS = 12, N_GAMES = 128, APPS_MAX = 8192, GO
 struct go_item { char *label; int kind; int opens; char *cmd; int menu; };
 static struct go_item start_items[] = {
     { "Terminal", K_TERM }, { "Files", K_FILES }, { "Text Editor", K_NOTE }, { "IDE", K_EDIT },
-    { "Calculator", K_CALC }, { "System Monitor", K_TASKS }, { "Settings", K_SETTINGS },
+    { "Calculator", K_CALC }, { "System Monitor", K_TASKS }, { "Machines", K_VMS }, { "Settings", K_SETTINGS },
     { "About C4IX", K_ABOUT }, { "-", 0 },
-    { "Games", 0, M_GAMES }, { "Run...", GO_RUN }, { "-", 0 }, { "Power Off...", GO_OFF }
+    { "Games", 0, M_GAMES }, { "Install C4IX...", GO_CMD, 0, "install" }, { "Upgrade C4IX...", GO_CMD, 0, "install -u" },
+    { "Run...", GO_RUN }, { "-", 0 },
+    { "Restart", GO_CMD, 0, "reboot" }, { "Shut Down", GO_CMD, 0, "shutdown" }, { "Exit Desktop", GO_OFF }
 };
 static int n_start;
 // The rows of every menu but Go, each menu's together (games_load)
@@ -284,6 +479,15 @@ static struct go_item game_items[N_GAMES];
 static int n_games, n_menus;
 static int menu_first[N_MENUS], menu_n[N_MENUS];
 
+// Go's row that runs CMD taken out (one that cannot be used here)
+static void go_drop(char *cmd) {
+    int k;
+    k = 0;
+    while (k < n_start && !(start_items[k].kind == GO_CMD && ui_eq(start_items[k].cmd, cmd))) ++k;
+    if (k >= n_start) return;
+    while (k + 1 < n_start) { memcpy((char *)&start_items[k], (char *)&start_items[k + 1], sizeof(struct go_item)); ++k; }
+    --n_start;
+}
 static struct go_item *menu_items(int m) { return m ? &game_items[menu_first[m]] : start_items; }
 static int menu_count(int m) { return m ? menu_n[m] : n_start; }
 
@@ -407,17 +611,19 @@ static void games_load() {
     while (k > 0) { --k; menu_first[game_items[k].menu] = k; ++menu_n[game_items[k].menu]; }
 }
 
-// Games is in the menu only where there is one to list
+// Games is in the menu only where there is one to list, and Machines
+// only on c4pc's hypervisor. A row moves whole: its command came with it
+// (the 64-bit desktop, with no games, had Shut Down rebooting and Restart
+// doing nothing, 2026-11-24)
 static void start_games() {
     int k, n;
     games_load();
     k = 0;
     n = 0;
     while (k < n_start) {
-        if (!start_items[k].opens || menu_n[start_items[k].opens]) {
-            start_items[n].label = start_items[k].label;
-            start_items[n].kind = start_items[k].kind;
-            start_items[n].opens = start_items[k].opens;
+        if ((!start_items[k].opens || menu_n[start_items[k].opens]) &&
+            (start_items[k].kind != K_VMS || (__c4_info() & C4I_HV_BIT))) {
+            if (n != k) memcpy((char *)&start_items[n], (char *)&start_items[k], sizeof(struct go_item));
             ++n;
         }
         ++k;
@@ -597,7 +803,11 @@ static void start_pick(struct go_item *it) {
     if (it->kind > 0) launch(it->kind);
     else if (it->kind == GO_RUN) inputbox(0, "Run", "Program to run:", "", A_RUN);
     else if (it->kind == GO_OFF) running = 0;
-    else if (it->kind == GO_CMD) run_command(it->cmd);
+    else if (it->kind == GO_CMD) {
+        // with the hypervisor's machines running, they shut down first (machines.c)
+        if ((ui_eq(it->cmd, "shutdown") || ui_eq(it->cmd, "reboot")) && machines_before_power(it->cmd)) return;
+        run_command(it->cmd);
+    }
 }
 
 // A press: as a move first (a touch has none before it), then a row that
@@ -617,6 +827,96 @@ static void go_press(int x, int y) {
     if (it) start_pick(it);
 }
 
+// ---- Alt+Tab: the windows, and the games it put in the background ------------------
+//
+// A game on the whole display goes to the background with Alt+Tab (the
+// kernel parks it: include/display.h) and the desktop is back; its button
+// on the taskbar, after the windows', brings it back, as Alt+Tab here does.
+// Held Alt, each Tab steps on (Shift+Tab back) through the window in
+// front, the parked games, the last parked first, and the other windows
+// from the top down; a box in the middle names the one stepped to, and
+// letting Alt go brings it to the front -- a window raised, a game given
+// the display (DISP_RESUME). So one Alt+Tab is the way back to where you
+// were. Esc lets it be.
+enum { AT_MAX = 24, KEY_ALT = 18, AT_W = 360, AT_H = 64 };
+static int at_on, at_sel, at_n;
+static int at_ids[AT_MAX];         // a window's number, or minus a parked game's task id
+static int resume_id;              // a game to give the display to, at the loop's next turn
+static int tinfo[TASKINFO_WORDS];
+
+static int n_parked() { int k; k = 0; while (udisplay(DISP_PARKED, k)) ++k; return k; }
+
+// a task's name, from utaskinfo
+static char *task_name(int id) {
+    int i;
+    i = 0;
+    while (utaskinfo(i, tinfo)) { if (tinfo[0] == id) return (char *)(tinfo + 8); ++i; }
+    return "game";
+}
+static int at_has(int id) {
+    int k;
+    k = 0;
+    while (k < at_n) { if (at_ids[k] == id) return 1; ++k; }
+    return 0;
+}
+static void at_add(int id) { if (at_n < AT_MAX && !at_has(id)) { at_ids[at_n] = id; ++at_n; } }
+static void at_build() {
+    struct win *w, *f;
+    int k, id;
+    at_n = 0;
+    f = win_get(wk_focus());
+    if (f && f->used && !f->dialog) at_add(f->id);
+    k = 0;
+    while ((id = udisplay(DISP_PARKED, k))) { at_add(0 - id); ++k; }
+    w = f ? f->below : 0;
+    while (w) { if (w->used && !w->dialog) at_add(w->id); w = w->below; }
+    w = win_first();
+    while (w) { if (w->used && !w->dialog) at_add(w->id); w = w->next; }
+}
+// the one stepped to, to the front
+static void at_pick() {
+    int v;
+    at_on = 0;
+    v = at_sel < at_n ? at_ids[at_sel] : 0;
+    if (v > 0 && wk_alive(v)) wk_raise(v);
+    else if (v < 0) resume_id = 0 - v;
+    wk_redraw_all();
+}
+// its keys: 1 taken
+static int at_key(int down, int code, int mods) {
+    if (down && code == KEY_TAB && (mods & M_ALT) && !(mods & M_CTRL)) {
+        if (!at_on) { at_build(); at_on = 1; at_sel = 0; }
+        if (at_n) at_sel = (at_sel + ((mods & M_SHIFT) ? at_n - 1 : 1)) % at_n;
+        wk_redraw_all();
+        return 1;
+    }
+    if (!at_on) return 0;
+    if (!down && code == KEY_ALT) { at_pick(); return 1; }
+    if (down && code == KEY_ESC) { at_on = 0; wk_redraw_all(); }
+    return 1;
+}
+// its box, over everything
+static void draw_alttab() {
+    int x, y, v, kind;
+    char *name;
+    struct win *w;
+    if (!at_on || !at_n) return;
+    x = (wk.sw - AT_W) / 2; y = (wk.sh - AT_H) / 2;
+    gui_rect(x, y, AT_W, AT_H, C_FACE);
+    d_bevel(x, y, AT_W, AT_H, B_RAISED);
+    v = at_ids[at_sel];
+    kind = ICON_TASKS; name = "";
+    if (v > 0 && (w = win_get(v))) { kind = w->kind; name = w->title; }
+    else if (v < 0) name = task_name(0 - v);
+    d_icon(kind, x + 14, y + 14);
+    d_text(x + 40, y + 14, C_DARK, F_BOLD, name);
+    ui_num(tbuf, at_sel + 1);
+    ui_cat(tbuf, " of ");
+    ui_num(tbuf + ui_len(tbuf), at_n);
+    ui_cat(tbuf, v < 0 ? ": in the background" : ": a window");
+    d_text(x + 40, y + 36, C_SHADOW, F_SANS, tbuf);
+}
+
 // ---- the taskbar ----------------------------------------------------------------------
 
 static int n_buttons() {
@@ -624,6 +924,7 @@ static int n_buttons() {
     int n;
     n = 0; w = win_first();
     while (w) { if (w->used && !w->dialog) ++n; w = w->next; }
+    n = n + n_parked();
     return n;
 }
 static int button_w() { int n, w; n = n_buttons(); if (!n) return 150; w = (wk.sw - 64 - 178) / n - 4; return w > 150 ? 150 : w; }
@@ -739,6 +1040,18 @@ static void draw_taskbar() {
         }
         w = w->next;
     }
+    // the parked games: a button each, its task's name
+    i = 0;
+    while ((f = udisplay(DISP_PARKED, i))) {
+        bx = 64 + k * (bw + 4);
+        gui_rect(bx, ty + 4, bw, 22, C_FACE);
+        if (ui_style != S_FLAT) d_bevel(bx, ty + 4, bw, 22, B_RAISED);
+        d_icon(ICON_TASKS, bx + 4, ty + 7);
+        wk_clip_screen(bx + 22, ty + 4, bw - 26, 22);
+        d_text(bx + 24, ty + 9, C_SHADOW, F_SANS, task_name(f));
+        wk_noclip();
+        ++k; ++i;
+    }
     gui_rect(cpu_x(), ty + 4, CPU_W, 22, C_FACE);
     if (ui_style != S_FLAT) d_bevel(cpu_x(), ty + 4, CPU_W, 22, B_SUNKEN);
     gui_rect(cpu_x() + 5, ty + 8, 8, 14, 0x000000);
@@ -767,6 +1080,7 @@ static void front() {
     if (wk_in_damage(0, wk.sh - TASK_H, wk.sw, TASK_H)) draw_taskbar();
     if (go_depth) draw_start();
     if (vol_open) draw_volume();
+    draw_alttab();
 }
 
 static int popup() { return go_depth || vol_open; }
@@ -774,7 +1088,7 @@ static int popup() { return go_depth || vol_open; }
 // ---- input the shell takes before the windows, and where there are none ----
 
 static int mouse_front(int ev, int x, int y, int b) {
-    int k, bw, ty;
+    int k, bw, ty, n, id;
     struct win *w;
     ty = wk.sh - TASK_H;
     if (vol_open) {
@@ -820,6 +1134,12 @@ static int mouse_front(int ev, int x, int y, int b) {
         }
         w = w->next;
     }
+    // a parked game's: the display its again
+    n = 0;
+    while ((id = udisplay(DISP_PARKED, n))) {
+        if (ui_hit(x, y, 64 + k * (bw + 4), ty + 4, bw, 22)) { resume_id = id; return 1; }
+        ++k; ++n;
+    }
     return 1;
 }
 
@@ -830,21 +1150,27 @@ static void mouse_desk(int ev, int x, int y, int b) {
     t = now_ms();
     k = 0 - 1;
     i = 0;
-    while (i < N_ICONS) { if (ui_hit(x, y, 14, 12 + i * 72, 56, 64)) k = i; ++i; }
+    while (i < n_icons) { if (ui_hit(x, y, 14, 12 + i * 72, 56, 64)) k = i; ++i; }
     if (k >= 0 && k == icon_k && t - icon_t < 500) {
-        if (icon_kinds[k] == 0) files_open("/"); else launch(icon_kinds[k]);
+        if (icon_kinds[k] == 0) files_open("/");
+        else if (icon_kinds[k] == K_INSTALL) run_command("install");   // in a Terminal: it asks first
+        else launch(icon_kinds[k]);
         icon_k = 0 - 1;
     } else { icon_k = k; icon_t = t; }
 }
 
 static int key(int down, int code, int ch, int mods) {
     icon_k = 0 - 1;
+    if (at_key(down, code, mods)) return 1;
     // Ctrl+Shift+Esc: System Monitor, from anywhere
     if (code == KEY_ESC && (mods & M_CTRL) && (mods & M_SHIFT)) { tasks_open(); return 1; }
     if (go_depth && code == KEY_ESC) { go_depth = 0; wk_redraw_all(); return 1; }
     if (vol_open && code == KEY_ESC) { vol_close(); return 1; }
     return 0;
 }
+
+// a key let go: Alt, ending an Alt+Tab
+static int keyup(int code, int ch, int mods) { return at_key(0, code, mods); }
 
 static int pointer(int x, int y) { return go_depth || vol_open || y >= wk.sh - TASK_H ? PTR_ARROW : 0 - 1; }
 
@@ -862,7 +1188,8 @@ static void resized() {
 
 static struct wk_shell shell = {
     .desktop = desktop, .front = front, .popup = popup, .mouse_front = mouse_front,
-    .mouse_desk = mouse_desk, .key = key, .pointer = pointer, .answer = answer, .resized = resized
+    .mouse_desk = mouse_desk, .key = key, .pointer = pointer, .answer = answer, .resized = resized,
+    .keyup = keyup
 };
 
 // ---- starting and stopping ------------------------------------------------------------
@@ -887,12 +1214,28 @@ static void shutdown_screen() {
 }
 
 // The ring's command half takes the largest frame the desktop sends, one
-// of the picture's tiles (wall.c): 128x96 at 1024x768, 48 KB. A frame
-// longer than half of it is placed only when the ring's head happens to
-// allow (gui_frame), so the half is 128 KB.
+// of the picture's tiles (wall.c): an eighth of the screen each way, 128x96
+// at 1024x768, 48 KB. A frame longer than half of it is placed only when
+// the ring's head happens to allow (gui_frame), so the half is 128 KB --
+// or, where the screen has larger modes (c4pc: 1920x1200's tile is 144 KB,
+// 2560x1600's 250 KB), twice the largest one's tile, and some (ring_size).
 // GUI_M_REL: the mouse's motion while it is locked to the display, which
 // only a canvas that asked for it (window.h's L) has it be (term.c)
 enum { RING = 262144, EVENTS = GUI_M_MOVE | GUI_M_BUTTONS | GUI_M_KEYS | GUI_M_WHEEL | GUI_M_WINDOW | GUI_M_REL };
+static int ring;                   // the display's ring, in bytes (ring_size)
+// its command half, in words: what one frame -- a picture's tile -- may take (wall.c)
+int desk_ring_words() { return ring / 2 / sizeof(int) - 3; }
+static int ring_size() {
+    int i, t, n;
+    n = RING;
+    i = 0;
+    while (i < n_sizes) {
+        t = 2 * ((size_w[i] + 7) / 8) * ((size_h[i] + 7) / 8) * sizeof(int) + 65536;
+        if (t > n) n = (t + 4095) & ~4095;
+        ++i;
+    }
+    return n;
+}
 
 // The display lets the mouse go, and the kit draws its pointer again
 void desk_unlock() { gui_cursor(GUI_PTR_ARROW); wk_repoint(); }
@@ -913,17 +1256,30 @@ int main(int argc, char **argv) {
     // the display, from the kernel, giving way to a game that asks for it
     // (include/display.h, and "aside" below)
     if (!udisplay_take(DISP_YIELDS)) { printf("desktop: a program has the display\n"); return 1; }
-    if (!(region = ualloc(RING))) { printf("desktop: no memory for the display's ring\n"); udisplay_give(); return 1; }
     theme_init();
+    sizes_init();                      // the screen's modes, where it has them
+    ring = ring_size();
+    if (!(region = ualloc(ring))) { printf("desktop: no memory for the display's ring\n"); udisplay_give(); return 1; }
+    vmw_clip_init();                   // the host's clipboard, under VMware
     theme_apply();                     // the default scheme, unless the file names one
     theme_load();
     // at the size Settings chose: 800x600 unless the file names another
-    if (!gui_attach(region, RING, size_w[cur_size], size_h[cur_size])) { printf("desktop: the display refused the ring\n"); udisplay_give(); return 1; }
+    if (!gui_attach(region, ring, size_w[cur_size], size_h[cur_size])) { printf("desktop: the display refused the ring\n"); udisplay_give(); return 1; }
     // GUI_M_WINDOW too: a resize or a focus change from the page means the
     // canvas may have been cleared, and the scene is drawn again
     gui_events(EVENTS);
+    mode_apply();
     volume_apply();
     n_start = sizeof(start_items) / sizeof(start_items[0]);
+    // Machines on the desktop where the hypervisor is; Install C4IX, on the
+    // desktop and in Go, only booted from c4pc's disc; Upgrade C4IX, in Go,
+    // only where hd0 has a partition 1 to upgrade too
+    n_icons = N_ICONS - 2;
+    if (__c4_info() & C4I_HV_BIT) ++n_icons;
+    else { icon_labels[N_ICONS - 2] = icon_labels[N_ICONS - 1]; icon_kinds[N_ICONS - 2] = icon_kinds[N_ICONS - 1]; }
+    if (installable()) ++n_icons;
+    else go_drop("install");
+    if (!upgradable()) go_drop("install -u");
     start_games();
     // the kit's Notepad, as this desktop has always called it
     notepad_name = "Text Editor";
@@ -936,11 +1292,13 @@ int main(int argc, char **argv) {
     notepad_cfg = "/etc/notepad.cfg";
     umkdir("/etc");
     wk_init(&shell);
-    wall_load("/usr/share/splash/c4ix.c4p.gz");
+    wall_pick();                       // the picture for this desktop and screen (wall.c)
     icon_k = 0 - 1;
-    printf("desktop: running on the display. Go > Power Off to come back here.\n");
+    printf("desktop: running on the display. Go > Exit Desktop to come back here.\n");
 
     term_open(0);
+    // the hypervisor's control C4IX: its System Monitor and Machines, at once
+    if (__c4_info() & C4I_HV_BIT) { launch(K_TASKS); machines_open(); }
     running = 1; wk_redraw_all();
     clock_min = 0 - 1; last_tick = 0; last_draw = 0;
     start_ms = now_ms(); second_draw = 0;
@@ -953,6 +1311,9 @@ int main(int argc, char **argv) {
         // the terminals' pipes, so their programs run on, but drawing
         // nothing and reading no events, which go to the game. Then the
         // display again, at the desktop's size, and the whole scene drawn on it.
+        // A game Alt+Tab put in the background, asked for (its button, Alt+Tab
+        // here): it has the display again, and the desktop stands aside as below
+        if (!aside && resume_id) { k = resume_id; resume_id = 0; at_on = 0; if (udisplay(DISP_RESUME, k)) aside = 1; }
         if (!aside && udisplay(DISP_STATE, 0) == 1 && udisplay(DISP_YIELD, 0)) aside = 1;
         if (aside) {
             if (udisplay(DISP_STATE, 0) == 2) {
@@ -961,7 +1322,7 @@ int main(int argc, char **argv) {
                 continue;
             }
             aside = 0;
-            gui_attach(region, RING, wk.sw, wk.sh);
+            gui_attach(region, ring, wk.sw, wk.sh);
             gui_events(EVENTS);
             gui_cursor(saver_active() ? GUI_PTR_NONE : GUI_PTR_ARROW);
             wk_repoint();

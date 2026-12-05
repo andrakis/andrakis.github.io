@@ -273,6 +273,7 @@ static void init_usage() {
           "                       unpacks first, with a loading screen,\n"
           "                       then the shell runs \"desktop &\" and\n"
           "                       \"top\", as if they were typed\n"
+          "  c4ix.c4r --desktop --no-top   ... and no top (c4pc's serial)\n"
           "  c4ix.c4r -e CMD      the shell runs CMD first, as if it were\n"
           "                       typed (up to four, after --desktop's own\n"
           "                       if both are given)\n");
@@ -340,12 +341,16 @@ int init_main(int argc, int argv) {
     char *shargv[16];
     char *vav[3];
     char *cmds[4];
-    int i, desktop, shargc, ncmd, k, vrc;
+    char *home, *root;
+    int i, desktop, notop, shargc, ncmd, k, vrc, hd;
 
     av = (char **)argv;
     i = 1;
     desktop = 0;
+    notop = 0;
     ncmd = 0;
+    home = 0;
+    root = 0;
 
     if (i < argc) {
         if (init_is(av[i], "-h") || init_is(av[i], "--help")) {
@@ -362,7 +367,22 @@ int init_main(int argc, int argv) {
         // --desktop (the browser's boot): the shell starts top in the
         // background on the console, then the desktop on the display,
         // as typing "top &" and "desktop" at the first prompt would
-        if (i < argc && init_is(av[i], "--desktop")) { desktop = 1; ++i; }
+        // and in any order:
+        // --home hd0p1: a disk's /home at /home once the system's files are there
+        // --root hd0p1: / on the disk C4IX was installed on (install.c),
+        //   the whole system there: nothing unpacked, nothing loaded into
+        //   memory that is not in use, every change kept
+        k = 1;
+        while (k) {
+            k = 0;
+            if (i < argc && init_is(av[i], "--desktop")) { desktop = 1; ++i; k = 1; }
+            // --no-top: --desktop's console without top, where no one sees
+            // the console (c4pc's serial line: GRUB's entries); `top` at
+            // its prompt still runs it
+            else if (i < argc && init_is(av[i], "--no-top")) { notop = 1; ++i; k = 1; }
+            else if (i + 1 < argc && init_is(av[i], "--home")) { home = av[i + 1]; i = i + 2; k = 1; }
+            else if (i + 1 < argc && init_is(av[i], "--root")) { root = av[i + 1]; i = i + 2; k = 1; }
+        }
         // -e CMD: the shell runs CMD as if it were typed (the web page's
         // "Wolfenstein 3D on C4IX" boots the console with -e "wolf3d --direct")
         while (i + 1 < argc && ncmd < 4 && init_is(av[i], "-e")) { cmds[ncmd++] = av[i + 1]; i += 2; }
@@ -381,7 +401,16 @@ int init_main(int argc, int argv) {
         vav[0] = "c4ix-vfsload.c4r";
         vav[1] = "-w";
         vav[2] = 0;
-        vrc = (v = task_spawn(vav[0], desktop ? 2 : 1, (int)vav)) ? task_wait(v) : 0;
+        vrc = 0;
+        if (root) {
+            // the system is the disk's: no manifest, no archive to unpack
+            hd = blk_parse(root);
+            if (hd < 0 || vfs_mount_root(hd) < 0) {
+                kprintf("init: --root %s: it could not be mounted at / (dmesg says why), so the system's files are not there.\n", root);
+                kprintf("init: the boot stops here.\n");
+                return 4;
+            }
+        } else vrc = (v = task_spawn(vav[0], desktop ? 2 : 1, (int)vav)) ? task_wait(v) : 0;
         if (vrc == 3 && desktop) {
             // the system did not fit: say so and stop, rather than start
             // a desktop that falls over on what is missing
@@ -395,6 +424,11 @@ int init_main(int argc, int argv) {
             kprintf("c4ix: the root archive could not be read, so the system's files are not there.\n");
             kprintf("c4ix: the boot stops here.\n");
             return 4;
+        }
+        if (home) {
+            hd = blk_parse(home);
+            if (hd < 0 || vfs_mount_sub(hd, "home", "/home", 0) < 0)
+                kprintf("init: --home %s: its /home could not be mounted at /home (dmesg says why)\n", home);
         }
         boot_done();
         con_booted();
@@ -412,10 +446,12 @@ int init_main(int argc, int argv) {
         if (desktop) {
             shargv[1] = "-e"; shargv[2] = "persist -d 60 &";
             shargv[3] = "-e"; shargv[4] = "desktop &"; shargv[5] = "-e"; shargv[6] = "top"; shargv[7] = 0;
-            shargc = 7;
+            shargc = notop ? 5 : 7;
         }
         for (k = 0; k < ncmd; ++k) { shargv[shargc++] = "-e"; shargv[shargc++] = cmds[k]; }
         shargv[shargc] = 0;
+        // shut down while the boot went on (the power button): no shell
+        if (sched_halting) return 0;
         if (!(a = task_spawn(shargv[0], shargc, (int)shargv))) {
             kprintf("init: cannot start '%s'\n", shargv[0]);
             return 1;

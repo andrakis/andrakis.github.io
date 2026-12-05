@@ -53,8 +53,9 @@ static void boot_frac(char *buf, int num, int den) {
 // The host's capability bits, by name: what the VM does (the devices
 // fitted to it have lines of their own, below)
 static void boot_caps(int info) {
-    klog("host: c4m%s%s%s%s%s%s%s%s\n",
+    klog("host: c4m%s, %d-bit words%s%s%s%s%s%s%s\n",
         (info & C4IX_I_C4MJS) ? " (libjs)" : "",
+        (int)sizeof(int) * 8,
         (info & C4IX_I_HRT) ? ", high-resolution timer" : "",
         (info & C4IX_I_SIG) ? ", signals" : "",
         (info & C4IX_I_FLT) ? ", float" : "",
@@ -102,11 +103,13 @@ void boot_report() {
             *(int *)C4IX_DISK_DRIVE = k;
             ro = *(int *)C4IX_DISK_RO;
             klog("drive %d: %s%s\n", k, ro ? "read-only" : "writable",
-                k == 0 ? ", the boot disk" : (!ro ? ", where persist keeps changes" : ""));
+                k == 0 ? ", the boot disk" : (k == 1 && !ro ? ", where persist keeps changes" : ""));
             ++k;
         }
         *(int *)C4IX_DISK_DRIVE = cur;
     }
+    if (info & C4IX_I_BLK) blk_banner();
+    net_init();                            // the network card, if c4pc fitted one (net.c)
     if (info & C4IX_I_MBOX)
         klog("mailbox: %d KB at 0x%08x\n", *(int *)C4IX_MBOX_LEN / 1024, *(int *)C4IX_MBOX_BASE);
     if (info & C4IX_I_GUI)
@@ -159,8 +162,15 @@ static int kernel_main(int argc, int argv) {
     sched_stop();
 
     task_shutdown();
+    vfs_umount_all();          // the disks written and marked clean (docs/c4ix-ext2.md)
     sl4b_stats();
     kprintf("c4ix: shutdown complete, %d tasks remain\n", task_count());
+    // restarted, where SYS_SHUTDOWN asked (sched_halt): the host's to do
+    if (sched_halting && sched_halt_how) {
+        kputs("c4ix: restarting the machine\n");
+        return C4IX_EXIT_REBOOT;
+    }
+    if (sched_halting) kputs("c4ix: the machine can be switched off\n");
     return 0;
 }
 

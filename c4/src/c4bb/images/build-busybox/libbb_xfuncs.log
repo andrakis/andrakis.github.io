@@ -1,0 +1,9 @@
+;;   tree: folded 72 - inlined 0 - spliced 0 ( 0 with an exit label) - dropped 29 functions
+warning: passing argument 2 of strncpy discards const qualifier (in function strncpy_IFNAMSIZ)
+warning: passing argument 1 of strlen discards const qualifier (in function full_write1_str)
+warning: passing argument 1 of strlen discards const qualifier (in function full_write2_str)
+warning: passing argument 1 of getenv discards const qualifier (in function wh_helper)
+warning: passing argument 3 of tcsetattr discards const qualifier (in function tcsetattr_stdin_TCSANOW)
+;; c4opt: 1460 -> 1391 instructions in 2 rounds
+;;   fold 36  mul->shl 0  adj0 0  jmp-next 0  threaded 0  dead 0  tail 0  fused 0
+;; c4lc: third_party/busybox/libbb/xfuncs.c - 36911 bytes - src/c4bb/images/build-busybox/libbb_xfuncs.c4o

@@ -1,0 +1,5 @@
+;;   tree: folded 49 - inlined 0 - spliced 0 ( 0 with an exit label) - dropped 29 functions
+warning: passing argument 2 of write discards const qualifier (in function safe_write)
+;; c4opt: 38 -> 38 instructions in 1 rounds
+;;   fold 0  mul->shl 0  adj0 0  jmp-next 0  threaded 0  dead 0  tail 0  fused 0
+;; c4lc: third_party/busybox/libbb/safe_write.c - 26675 bytes - src/c4bb/images/build-busybox/libbb_safe_write.c4o

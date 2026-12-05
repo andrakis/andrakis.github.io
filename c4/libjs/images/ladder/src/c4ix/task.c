@@ -108,11 +108,66 @@ struct task *task_vchild(struct task *p) {
     return t;
 }
 
+// A thread (SYS_THREAD 1, docs/c4ix-threads.md): a task in its group
+// leader's address space, as a vfork child is in its parent's, but run
+// beside it. Its own stack (guarded; pinned, TF_PAGEOK), registers,
+// signals and TLS; its leader's memory, image, libraries, descriptors
+// and cwd (vfparent, FDT). It starts at START, a function of its program's
+// taking one argument, with ARG, which START must not return from (libc's
+// ends the thread, SYS_THREAD 2). A thread's thread is its leader's.
+struct task *task_thread(struct task *p, int start, int arg) {
+    struct task *t, *l;
+    int top;
+    l = (p->tflags & TF_THREAD) ? (struct task *)p->vfparent : p;
+    if (!l || (l->tflags & TF_VFCHILD) || l->privs != PRIV_USER || l->state == TS_ZOMBIE) return 0;
+    if (!(t = task_alloc(l->name))) return 0;
+    sched_next_stack_words = p->spawn_stack ? p->spawn_stack / sizeof(int) : 0;
+    if (!sched_forge(t, 0, 0, 0)) {
+        sched_next_stack_words = 0;
+        sl4b_free(task_cache, (char *)t);
+        return 0;
+    }
+    sched_next_stack_words = 0;
+    sched_lock();
+    t->cwd = 0;                   // its leader's (FDT, vfs_cwd)
+    t->parent = l->id;
+    t->privs = l->privs;
+    TF_PUT(t, TF_USER, t->privs == PRIV_USER);
+    t->cpumask = (p->tflags & TF_PINSOFT) ? 0 : p->cpumask;
+    TF_PUT(t, TF_PINNED, t->cpumask);
+    sched_setnice(t, p->nice);
+    t->spawn_stack = l->spawn_stack;
+    t->img_libs = l->img_libs;
+    t->img_nlibs = l->img_nlibs;
+    t->vfparent = l;
+    TF_SET(t, TF_THREAD);
+    ++l->nthreads;
+    mmu_adopt(t);                 // its stack, in its leader's space
+    // START(ARG) as a call leaves it: a return address (0: it never
+    // returns) under ARG, on its new stack where it sees it (sched_vfork)
+    top = mmu_uva(t->stack + (t->stack_words - 8) * sizeof(int));
+    ((int *)top)[0] = 0;
+    ((int *)top)[1] = arg;
+    t->sv = SV_REGS;
+    t->sv_a = 0;
+    t->sv_bp = 0;
+    t->sv_pc = start;
+    t->sv_sp = top;
+    task_append(t);
+    task_state(t, TS_READY);
+    sched_wake = 1;
+    sched_unlock();
+    return t;
+}
+
 // Its execve or its exit: the parent's memory is the parent's again,
 // and the parent goes on from its vfork, which returns the child's id
 // (already in its saved accumulator).
 void task_unborrow(struct task *t) {
     struct task *p;
+    // a thread keeps its leader until it is freed (task_destroy): its
+    // stack is in the leader's space, and a group's end finds it by it
+    if (t->tflags & TF_THREAD) { t->img_libs = 0; t->img_nlibs = 0; return; }
     if (!(p = t->vfparent)) return;
     t->vfparent = 0;
     TF_CLR(t, TF_VFCHILD);
@@ -337,6 +392,27 @@ void task_ufree(int p) {
     free(h);
 }
 
+// realloc behind protected mode (sys.c's C4IX_OP_RALC): a new block, what
+// fits of the old one copied in, the old one freed -- by hand, as vfs.c's
+// vn_grow grows a file, since a listed block's header has to go with it.
+// P that is not one of the task's blocks gives 0 and is left alone, as a
+// realloc that fails leaves its block.
+int task_urealloc(struct task *t, int p, int bytes) {
+    int *h;
+    int n, q;
+    if (!p) return task_ualloc(t, bytes);
+    if (bytes < 0) return 0;
+    if (mmu_on) n = umem_size(t, p);
+    else {
+        h = (int *)p - UBLOCK_WORDS;
+        n = h[3] == UBLOCK_MAGIC ? h[2] : -1;
+    }
+    if (n < 0 || !(q = task_ualloc(t, bytes))) return 0;
+    memcpy((char *)q, (char *)p, n < bytes ? n : bytes);
+    task_ufree(p);
+    return q;
+}
+
 static void task_ufree_all(struct task *t) {
     int *h, *n;
     int ring;
@@ -361,7 +437,18 @@ static void task_ufree_all(struct task *t) {
 // Free what a task owns. Only ever called for a task nobody is
 // standing on -- see task_release.
 static void task_destroy(struct task *t) {
+    struct task *l;
+    // a thread: its leader's no more (whose memory waited for it, task_busy)
+    l = 0;
+    if (t->tflags & TF_THREAD) {
+        l = (struct task *)t->vfparent;
+        t->vfparent = 0;
+        TF_CLR(t, TF_THREAD);
+        t->img_libs = 0; t->img_nlibs = 0;
+    }
     ck_task_free(t);
+    t->al_at = 0;
+    if (t->exe) { free((char *)t->exe); t->exe = 0; }
     task_drop_image(t);
     if (t->stack) ufree(t->stack);
     if (t->env_vec) ufree(t->env_vec);
@@ -370,6 +457,7 @@ static void task_destroy(struct task *t) {
     mmu_task_done(t);
     sl4b_free(task_cache, (char *)t);
     mmu_gone();
+    if (l) --l->nthreads;
 }
 
 // Its image, its libraries' code and data and its heap: what a task
@@ -410,10 +498,12 @@ void task_drop_image(struct task *t) {
 // the kernel is standing somewhere else. (C4KE learned the same
 // lesson: its idle task reaps zombies for exactly this reason.)
 void task_release(struct task *t) {
+    sys_steps_end(t);
     sched_lock();
     task_last_syscalls = t->nsyscalls;
     task_remember(t);
     fd_closeall(t);
+    sys_pollgone(t);
     task_unlink(t);
     sched_retire(t);
     if (task_busy(t)) {
@@ -469,6 +559,7 @@ void task_reap() {
 // before its parent first asked leaves a ghost with its parent's id.
 static int task_parent_is_user(struct task *t) {
     struct task *p;
+    if (t->tflags & TF_THREAD) return 1;     // a thread's join is answered from the ghosts
     if (!(p = task_get(t->parent))) return 1;
     return p->privs == PRIV_USER && !p->posix;
 }

@@ -1,5 +1,6 @@
 ace/
 advent/
+blood/
 bsdgames/
 doom/
 duke3d/
@@ -8,6 +9,7 @@ pdcurses/
 puzzles/
 quake/
 rott/
+sw/
 tyrian/
 wolf3d/
 c4dos.dir

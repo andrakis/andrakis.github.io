@@ -32,7 +32,10 @@
 
 // the largest screen the kit lays out for (arrays sized by it), a path,
 // and the window chrome's measures, which every look shares
-enum { WK_MAX_W = 1280, WK_MAX_H = 1024, WK_PATH = 256, WK_NAME = 64 };
+// WK_MAX_W x WK_MAX_H: the largest screen the kit lays itself out on, the
+// largest of c4pc's modes (pc/screen.c MODES); a larger display is used
+// only that far
+enum { WK_MAX_W = 2560, WK_MAX_H = 1600, WK_PATH = 256, WK_NAME = 64 };
 enum { BORDER = 4, TITLE_H = 18, MENU_H = 20 };
 
 // ---- what the kit and its windows share -----------------------------------
@@ -49,6 +52,8 @@ struct wk_env {
     int desk, face, light, shadow;    // the scheme's colours (Settings)
     int title, title2, ititle, ititle2, sel;
     int fsans, fbold, fsize;          // the interface's font (wk_font_use): F_SANS's, F_BOLD's, a size step
+    int text, field;                  // the scheme's text, and what text is written on (fields, lists):
+                                      // black and white but in a dark scheme (last: grin's table)
 };
 // A grin application (compiled with -D WK_IMPORT, src/grin/import.c) has
 // no wk of its own: it reads grin's, through the pointer grin publishes
@@ -60,9 +65,13 @@ extern struct wk_env *wk_import_env;
 extern struct wk_env wk;
 #endif
 
-// colours: these never change...
-enum { C_DARK = 0x000000, C_WHITE = 0xffffff, C_GREEN = 0x00ff00 };
-// ... and these are the scheme's
+// colours: this never changes...
+enum { C_GREEN = 0x00ff00 };
+// ... and these are the scheme's: C_DARK is text (and lines drawn as text
+// is), C_WHITE what text is written on and the selection's text -- black
+// and white, but the other way about in a dark scheme (Hypervisor's)
+#define C_DARK    (wk.text)
+#define C_WHITE   (wk.field)
 #define C_DESK    (wk.desk)
 #define C_FACE    (wk.face)
 #define C_LIGHT   (wk.light)
@@ -109,7 +118,8 @@ enum { PTR_ARROW = 0, PTR_TEXT = 1, PTR_RESIZE = 2, PTR_LOCK = 8, PTR_COLS = 9 }
 // the C4IX desktop's window kinds
 enum { ICON_TERM = 1, ICON_INFO = 2, ICON_FILES = 3, ICON_TASKS = 4, ICON_NOTE = 5,
        ICON_CALC = 6, ICON_MSG = 7, ICON_INPUT = 8, ICON_EDIT = 9, ICON_SETTINGS = 10,
-       ICON_CLOCK = 11, ICON_FILEBOX = 12 };          // (the dialogs are drawn with none)
+       ICON_CLOCK = 11, ICON_FILEBOX = 12,            // (the dialogs are drawn with none)
+       ICON_VMS = 13 };                               // Machines (c4pc's hypervisor)
 
 // ---- classes ----------------------------------------------------------------
 //
@@ -191,6 +201,14 @@ void  wk_filebox(int owner, int dialog, int save, char *pattern, char *buf, int 
 // kit's own memory, so a paste after the copier has gone still has it
 int   wk_clip_set(char *s, int n);    // 1 if it took it
 char *wk_clip_get(int *n);
+// the host's clipboard (VMware's, through c4pc: the desktop's shell.c):
+// push, what was copied here; pull, the host's text into *S and *N when
+// it changed since (1; 0 when it did not), taken on the next paste here
+struct wk_clip_host {
+    int (*push)(char *s, int n);
+    int (*pull)(char **s, int *n);
+};
+extern struct wk_clip_host wk_clip_host;
 
 // ---- drawing (draw.c), only inside draw(): client-relative and clipped -----
 void d_rect(int x, int y, int w, int h, int rgb);
@@ -239,6 +257,24 @@ int  ui_key_cut(int code, int ch, int mods);
 int  ui_key_paste(int code, int ch, int mods);
 int  ui_field_hit(int px, int x, int w, char *text, int caret);   // the caret for a click
 void ui_check(int x, int y, char *label, int on);  // a check box and its label
+// A dropdown (ui.c): a box with the chosen item and an arrow; pressed, its
+// list opens below it, drawn by ui_drop_list after the rest of the window
+// so that it is over it. ui_drop_mouse takes every press and move while
+// one is open: 0 not the drop's, 1 the drop's, 2 the drop's and its choice
+// changed (d->sel). ui_drop_key: Up, Down, Enter, Esc on a focused one.
+// up: its list opens above the box (one near the window's foot)
+struct ui_drop { int open, sel, n, hover; char **items; int up; };
+void ui_drop(int x, int y, int w, struct ui_drop *d);
+void ui_drop_list(int x, int y, int w, struct ui_drop *d);
+int  ui_drop_mouse(int ev, int px, int py, int x, int y, int w, struct ui_drop *d);
+int  ui_drop_key(struct ui_drop *d, int code);
+// A field that checks what is typed (ui.c): ui_field_bad edges a field drawn
+// with ui_field in red, for a value the window will not take; a number's
+// field takes digits alone (ui_numfield_key) and ui_num_ok says whether its
+// text is a number from LO to HI
+void ui_field_bad(int x, int y, int w);
+int  ui_numfield_key(char *text, int max, int *caret, int code, int ch, int mods);
+int  ui_num_ok(char *text, int lo, int hi);
 // a splitter: the bar between two panes side by side, dragged across
 void ui_splitter(int x, int y, int w, int h);
 int  ui_split_click(int px, int py, int x, int y, int w, int h, int pos);   // 1: pressed, a drag from POS begun
@@ -295,6 +331,7 @@ struct wk_shell {
     int  (*pointer)(int x, int y);    // PTR_* there, or -1 for the kit's
     void (*answer)(int dialog, int result);                 // a dialog with no owner
     void (*resized)();                // the screen changed size: set the area, relayout
+    int  (*keyup)(int code, int ch, int mods);              // a key let go, before the focused window: 1 took it
 };
 
 void wk_init(struct wk_shell *s);     // after gui_attach: the screen's size from the display
@@ -574,7 +611,9 @@ enum { TASK_H = 30, SIGINT = 2, SIGTERM = 15 };
 
 // window kinds (the kit's icons have the same numbers)
 enum { K_TERM = 1, K_ABOUT = 2, K_FILES = 3, K_TASKS = 4, K_NOTE = 5, K_CALC = 6,
-       K_MSG = 7, K_INPUT = 8, K_EDIT = 9, K_SETTINGS = 10, K_CLOCK = 11, N_KINDS = 12 };
+       K_MSG = 7, K_INPUT = 8, K_EDIT = 9, K_SETTINGS = 10, K_CLOCK = 11, K_VMS = 13, N_KINDS = 14 };
+// __c4_info's bit for c4pc's hypervisor (Machines; docs/c4pc-hypervisor.md)
+enum { C4I_HV_BIT = 0x400000 };       // the hypervisor's control C4IX (a guest's is 0x800000: c4pc's C4I_HVG)
 
 // dialog results reach the window that asked through its answer hook
 enum { A_NONE = 0, A_DELETE = 1, A_RENAME = 2, A_NEWDIR = 3, A_OPEN = 4, A_SAVEAS = 5,
@@ -634,6 +673,16 @@ void tasks_mouse(struct win *w, int ev, int x, int y, int cw, int ch);
 void tasks_key(struct win *w, int code, int ch, int mods);
 void tasks_tick(struct win *w);
 void tasks_answer(struct win *w, int action, int yes);
+
+// ---- machines.c: Machines, the hypervisor's machines (c4pc --hv) ----
+int machines_before_power(char *cmd);     // Shut Down / Restart with guests running: 1 if Machines took it
+int  machines_open();
+void machines_draw(struct win *w, int ox, int oy, int cw, int ch, int focused);
+void machines_mouse(struct win *w, int ev, int x, int y, int cw, int ch);
+void machines_key(struct win *w, int code, int ch, int mods);
+void machines_tick(struct win *w);
+void machines_answer(struct win *w, int action, int yes);
+void machines_command(struct win *w, int menu, int item);   // View: Proxmox's look or VMware's
 
 int  note_open(char *path);       // the kit's Notepad, as the Text Editor
 
@@ -712,15 +761,18 @@ void theme_set_font(int face, int size);
 // the screen's size (Settings): one of the sizes offered, asked of the
 // display at once and when the desktop starts, and remembered with the rest
 int  display_count();
+int  display_modes();              // 1: the sizes are the screen's own modes (c4pc), chosen with Apply
 char *display_name(int i);         // "800x600"
 int  display_cur();                // the one in use
 void display_set(int i);
 
 // ---- wall.c: the desktop's picture ----
 int  wall_load(char *path);
+int  wall_pick();                             // the picture for this desktop and screen shape
 int  wall_draw(int x, int y, int w, int h);   // 0: no picture, fill with C_DESK
 int  wall_shown();
 void wall_resize();                           // the screen changed size: the tiles again
+int  desk_ring_words();                       // shell.c: the display ring's command half, in words
 // apps.c -- About and Settings. docs/c4ix-desktop.md. (The Calculator and the
 // Text Editor are the window kit's: calc.c and notepad.c in src/winkit.)
 
@@ -759,7 +811,9 @@ void about_draw(struct win *w, int ox, int oy, int cw, int ch, int focused) {
 // Display Properties, cut down: a list of schemes and a row of desktop
 // colours, each applied at once (theme_set, which also remembers them in
 // /etc/desktop.cfg), beside a preview drawn in the colours in use. The
-// screen's size too, which the display takes at once (display_set). And
+// screen's size too, which the display takes at once (display_set); where
+// the sizes are the screen's own modes (c4pc on a PC), as many as it has,
+// one chosen from a dropdown and taken with Apply. And
 // in a third column the interface's font, its face and size, with a
 // sample: every window's titles, menus and dialogs are drawn in it.
 // Under it, C4IX's accelerators (c4ix_accel.h): the machine's switch for
@@ -768,6 +822,21 @@ void about_draw(struct win *w, int ox, int oy, int cw, int ch, int focused) {
 
 static char *dflt_label;
 static char sbuf[16];
+// the screen's modes: the one chosen, not yet applied, and the list's names
+enum { SET_MODES = 32 };
+static struct ui_drop set_drop;
+static char *set_names[SET_MODES];
+static void drop_fill() {
+    int i;
+    set_drop.n = display_count() < SET_MODES ? display_count() : SET_MODES;
+    i = 0;
+    while (i < set_drop.n) { set_names[i] = display_name(i); ++i; }
+    set_drop.items = set_names;
+    set_drop.up = 1;                   // the group is near the window's foot
+    if (set_drop.sel < 0 || set_drop.sel >= set_drop.n) set_drop.sel = display_cur();
+}
+// where its box is in the client area: the Screen size group's (settings_draw)
+static int drop_y() { return 36 + theme_count() * 20 + 102 + 18; }
 // the second column's width, and where the third starts and how wide it is
 // and where the accelerators' group is, under the font's sample
 enum { SET_COL = 222, SET_X3 = 432, SET_COL3 = 146, SET_ACC = 250 };
@@ -778,6 +847,7 @@ int settings_open() {
     w = win_first();
     while (w) { if (w->used && w->kind == K_SETTINGS) { win_raise(w->id); return w->id; } w = w->next; }
     dflt_label = "Defaults";
+    set_drop.open = 0; set_drop.sel = display_cur();
     return win_open(K_SETTINGS, "Settings", 590, 450, 0);
 }
 
@@ -807,8 +877,15 @@ void settings_draw(struct win *w, int ox, int oy, int cw, int ch, int focused) {
     // the screen's size: two to a row
     y = y + 102;
     ui_group(ox + 8, y, 180, 60, "Screen size");
-    i = 0;
-    while (i < display_count()) { ui_radio(ox + 18 + (i % 2) * 84, y + 16 + (i / 2) * 20, display_name(i), i == display_cur()); ++i; }
+    if (display_modes()) {
+        // the screen's modes: a dropdown (its list drawn last, over the rest) and Apply
+        drop_fill();
+        ui_drop(ox + 18, oy + drop_y(), 114, &set_drop);
+        ui_button(ox + 138, oy + drop_y(), 44, 22, "Apply", 0, set_drop.sel != display_cur());
+    } else {
+        i = 0;
+        while (i < display_count()) { ui_radio(ox + 18 + (i % 2) * 84, y + 16 + (i / 2) * 20, display_name(i), i == display_cur()); ++i; }
+    }
     // the preview: the desktop, an inactive window, an active one
     x = ox + 200; y = oy + 14;
     d_rect(x, y, SET_COL, 170, C_DESK);
@@ -870,10 +947,17 @@ void settings_draw(struct win *w, int ox, int oy, int cw, int ch, int focused) {
         d_text(x + 10, y + 40, C_SHADOW, F_SANS, "unpacking and CRC");
     } else d_text(x + 10, y + 24, C_SHADOW, F_SANS, "Not on this machine");
     ui_button(ox + 8, oy + ch - 34, 86, 24, dflt_label, 0, 0);
+    if (display_modes()) ui_drop_list(ox + 18, oy + drop_y(), 114, &set_drop);
 }
 
 void settings_mouse(struct win *w, int ev, int x, int y, int cw, int ch) {
     int n, i, sy, k;
+    // the modes' dropdown: every press and move while it is open
+    if (display_modes()) {
+        drop_fill();
+        k = set_drop.open;
+        if (ui_drop_mouse(ev, x, y, 18, drop_y(), 114, &set_drop) || k) { mark_win_dirty(w); return; }
+    }
     if (ev != E_DOWN) return;
     n = theme_count();
     i = 0;
@@ -890,8 +974,12 @@ void settings_mouse(struct win *w, int ev, int x, int y, int cw, int ch) {
         ++i;
     }
     // the screen's size (settings_draw)
+    if (display_modes() && ui_hit(x, y, 138, drop_y(), 44, 22)) {
+        if (set_drop.sel != display_cur()) display_set(set_drop.sel); else mark_win_dirty(w);
+        return;
+    }
     i = 0;
-    while (i < display_count()) {
+    while (!display_modes() && i < display_count()) {
         if (ui_hit(x, y, 14 + (i % 2) * 84, sy + 102 + 14 + (i / 2) * 20, 80, 18)) { display_set(i); return; }
         ++i;
     }
@@ -926,6 +1014,8 @@ void settings_mouse(struct win *w, int ev, int x, int y, int cw, int ch) {
 // Up and Down walk the schemes; Esc or Enter closes
 void settings_key(struct win *w, int code, int ch, int mods) {
     int s, w2;
+    // the modes' list open: its keys (Esc shuts it, not the window)
+    if (display_modes() && set_drop.open) { ui_drop_key(&set_drop, code); mark_win_dirty(w); return; }
     s = theme_scheme();
     w2 = theme_wall();
     if (code == KEY_UP && s > 0) { theme_set(s - 1, theme_bg()); theme_set_wall(w2); }
@@ -3216,7 +3306,7 @@ static void f_draw(struct edit *e, int ox, int oy, int ch) {
     e->ffollow = 0;
     f_clamp(e, rows);
     dx = e->fleft * 6;
-    d_rect(ox, oy, e->fwx, ch, 0xf4f4f4);
+    d_rect(ox, oy, e->fwx, ch, C_WHITE == 0xffffff ? 0xf4f4f4 : C_WHITE);
     d_rect(ox, oy, e->fwx, FHDR, C_FACE);
     d_bevel(ox, oy, e->fwx, FHDR, B_RAISED);
     d_text(ox + 6, oy + 4, C_DARK, F_BOLD, "Files");
@@ -3225,14 +3315,14 @@ static void f_draw(struct edit *e, int ox, int oy, int ch) {
     y = oy + FHDR + 2;
     while (i < e->fn && i < e->ftop + rows) {
         x = ox + 4 + e->fdepth[i] * 12 - dx;
-        if (i == cur) d_rect(ox, y, e->fwx, FROW, 0xc8dcff);
+        if (i == cur) d_rect(ox, y, e->fwx, FROW, C_WHITE == 0xffffff ? 0xc8dcff : C_FACE);
         if (e->fflag[i] & F_DIR) {
             if (e->fflag[i] & F_OPEN) { d_line(x, y + 6, x + 4, y + 10, C_DARK); d_line(x + 4, y + 10, x + 8, y + 6, C_DARK); }
             else { d_line(x + 2, y + 4, x + 6, y + 8, C_DARK); d_line(x + 6, y + 8, x + 2, y + 12, C_DARK); }
             d_rect(x + 11, y + 3, 5, 2, 0xc8a000);
             d_rect(x + 11, y + 5, 13, 8, 0xffd84a);
         } else {
-            d_rect(x + 13, y + 2, 9, 12, C_WHITE);
+            d_rect(x + 13, y + 2, 9, 12, 0xffffff);
             d_recto(x + 13, y + 2, 9, 12, C_SHADOW);
         }
         p = e->fpath[i];
@@ -6278,9 +6368,9 @@ static void small_icon(int dir, int prog, int x, int y) {
     if (dir) {
         d_rect(x, y + 2, 6, 2, 0xc8a000); d_rect(x, y + 4, 14, 9, 0xffd84a); d_recto(x, y + 4, 14, 9, 0x806000);
     } else if (prog) {
-        d_rect(x, y + 1, 14, 12, C_WHITE); d_recto(x, y + 1, 14, 12, C_DARK); d_rect(x + 1, y + 2, 12, 3, C_TITLE);
+        d_rect(x, y + 1, 14, 12, 0xffffff); d_recto(x, y + 1, 14, 12, 0x000000); d_rect(x + 1, y + 2, 12, 3, C_TITLE);
     } else {
-        d_rect(x + 2, y, 10, 14, C_WHITE); d_recto(x + 2, y, 10, 14, C_SHADOW);
+        d_rect(x + 2, y, 10, 14, 0xffffff); d_recto(x + 2, y, 10, 14, C_SHADOW);
         d_rect(x + 4, y + 4, 6, 1, C_SHADOW); d_rect(x + 4, y + 7, 6, 1, C_SHADOW);
     }
 }
@@ -6938,6 +7028,2233 @@ int wk_fread(int fd, char *buf, int n) { return uread(fd, buf, n); }
 int wk_fwrite(int fd, char *buf, int n) { return write(fd, buf, n); }
 void wk_fclose(int fd) { uclose(fd); }
 int wk_readdir(char *dir, int i, char *name) { return ureaddir(dir, i, name); }
+// machines.c -- Machines: the hypervisor's machines, as Proxmox shows them
+// (c4pc --hv: docs/c4pc-hypervisor.md, stage 3). The control C4IX's
+// desktop has it in the Go menu and on the desktop when the hypervisor is
+// there, and opens it at its start.
+//
+// A tree on the left: c4pc, the PC; under it the control C4IX (VM 0, this
+// one: shown, not changed) and every machine -- each /vm/NAME/vm.cfg, and
+// each the hypervisor has made. On the right the one chosen: a toolbar
+// (Start, Shutdown, Stop, Restart, Pause or Resume, Attach, Delete) and
+// tabs:
+//   Summary   its state and settings, its CPU a second, and its screen large
+//   Console   its screen, and Attach: the PC's screen, keyboard and mouse
+//             until Ctrl+Alt+Home
+//   Hardware  memory, CPUs, MMU, its hard disk, swap and CD images; for
+//             c4pc, what c4pc found of the PC (HOST)
+//   Options   what it boots from, its kernel, boot archive and arguments,
+//             start at boot
+//   Load      four tabs of its own, the last minute, each graph with its
+//             scale and its value now beside it: CPU (each CPU's
+//             instructions a second and its time busy, %), Disk (each disk
+//             image's reads and writes, and c4pc's own disks), Memory (used,
+//             free, cached, swap), Network (each machine's card: bytes a
+//             second each way, its frames, drops and address -- INFO's net)
+//   Overview  btop's look, in the GUI: the processors across the top, then
+//             memory, disks and network, and the machines and the control
+//             C4IX's tasks, all at a glance
+//   Log       its console, as c4pc keeps it (LOG: c4pc's own, the control
+//             C4IX's, each guest's), scrolled
+// View chooses between that and VMware's look: a library of the machines
+// on the left, and on the right the one chosen -- its console when it
+// runs, its devices and details and "Power on" when it does not, and its
+// settings (the same form) a click away. The choice is kept in
+// /etc/machines.cfg.
+// Hardware and Options are a form: dropdowns where there is a choice,
+// fields that take only what fits (red-edged otherwise), Browse... for a
+// file; Apply writes vm.cfg, for the machine's next start. Create VM is one
+// form as well, and runs `vm create` in a Terminal, which shows the disk
+// image being written. A start that fails says why: `vm up`'s words, kept
+// in /vm/NAME/start.log. Shut Down and Restart from the Go menu, with
+// machines running, have them shut down here first (machines_before_power).
+//
+// The machine manager's window (HV_BASE) is read directly: state, info,
+// start, stop, attach, THUMB (a screen scaled into our memory), LOG, HOST.
+// INFO's and HOST's counters (heap, swap, blk<k>, idle<k>; io, diskio<k>,
+// pidle<k>) are cumulative, read each second and differenced; a c4pc that
+// has not got one shows "-" where it would go.
+// What is slow -- `vm up`, which reads the kernel and the boot archive, and
+// `vm create` -- runs as `vm`, in the background or in a Terminal.
+
+#include "desktop.h"
+// cpustat.c's code is taskmgr.c's (or the shared library's): its declarations alone here
+#ifdef C4IX_SHARED
+#include "cpustat.h"
+#else
+#define C4IX_SHARED 1
+#include "cpustat.h"
+#undef C4IX_SHARED
+#endif
+
+enum { R_A0 = 0x564, R_A1 = 0x568, R_A2 = 0x56c, R_A3 = 0x570, R_CMD = 0x574, R_RES = 0x578, R_COUNT = 0x57c };
+enum { C_START = 5, C_STOP = 6, C_ATTACH = 7, C_STATE = 9, C_INFO = 10, C_DELETE = 11, C_THUMB = 16, C_LOG = 17,
+       C_PAUSE = 18, C_RESUME = 19, C_HOST = 21 };
+enum { S_FREE = 0, S_MADE = 1, S_RUN = 2, S_HALT = 3, S_PAUSE = 4, S_NONE = 9 };
+// the toolbar: Create VM, then seven buttons 74 wide, 78 apart, to the right
+enum { N_TB = 7, TB = 78, TBW = 74 };
+enum { MAXM = 16, NAMEW = 32, HIST = 60, MAXC = 8, TREE_W = 170, TOOL_H = 34, TAB_Y = 40, PAGE_Y = 62, ROW_H = 22,
+       SW_MAX = 640, SH_MAX = 504, STRIP = 36, IMG_ID = 300, N_TABS = 7, LOGW = 32768, LOG_MAX = 800, LROW = 14,
+       CTL = 1,                                   // the control C4IX's row
+       A_DEL = 45, A_BOOT = 46, A_BROWSE = 60, A_CBROWSE = 80,
+       N_F = 11, FROW = 30, FLX = 170 };
+// the form's fields (Hardware 0-5, Options 6-10) and Create VM's (C_*)
+enum { F_MB = 0, F_CPUS = 1, F_MMU = 2, F_DISK = 3, F_SWAP = 4, F_CD = 5, F_BOOT = 6, F_KERNEL = 7, F_ARCH = 8,
+       F_ARGS = 9, F_AUTO = 10 };
+enum { CF_NAME = 0, CF_SYS = 1, CF_ISO = 2, CF_MB = 3, CF_CPUS = 4, CF_DISK = 5, CF_SWAP = 6, CF_AUTO = 7, N_CF = 8 };
+// the tabs, Load's own, and the counters' sizes: disks a machine, PC processors
+enum { T_SUM = 0, T_CON = 1, T_HW = 2, T_OPT = 3, T_LOAD = 4, T_TOP = 5, T_LOG = 6 };
+enum { L_CPU = 0, L_DISK = 1, L_MEM = 2, L_NET = 3, N_LTABS = 4, MAXB = 4, BNAME = 40, MAXP = 16 };
+// what a graph's numbers are: thousands of instructions a second, %, KB a second, bytes a second
+enum { G_KIPS = 0, G_PCT = 1, G_KBS = 2, G_BPS = 3 };
+// screens and graphs are black whatever the scheme (a dark one makes C_DARK light)
+enum { C_BLACK = 0x000000, C_GRID = 0x1c3a1c, C_RD = 0x40c040, C_WR = 0xd06060, C_LBL = 0x9aa0a8 };
+
+struct machines {
+    int n, sel, tab;                     // sel: 0 c4pc, 1 the control C4IX, 2.. a machine
+    char name[MAXM * NAMEW];
+    int id[MAXM], state[MAXM], mb[MAXM], cfg[MAXM], ncpu[MAXM];
+    int proc[MAXM];                      // the PC processor a machine runs on (its INFO's "processor")
+    long long cyc[MAXM];
+    long long ccyc[MAXM * MAXC];         // each CPU's instructions, at the last look
+    int rate[MAXM];                      // thousands of instructions a second
+    int hist[MAXM * HIST], nhist[MAXM];
+    int chist[MAXM * MAXC * HIST], nchist[MAXM];   // each CPU's, the last minute (row 0: c4pc's CPU 0 busy, %)
+    long long up0, idle0;                // c4pc's CPU 0: up and idle, ms, at the last look
+    int at_ms;
+    int pid;                             // a `vm up` running, or 0
+    char job[NAMEW];
+    int restart;                         // a machine to start again once it has stopped: its id, or 0
+    char status[120];
+    int shown, sw, sh;                   // whose screen the images are (its row), and their size
+    int power;                           // shutting the machines down before C4IX: since when (ms), or 0
+    char power_cmd[16];                  // ... then this: shutdown, or reboot
+    int ltop;                            // the Log's first line shown; -1: its end, following
+    int lrows, ln;                       // its rows shown, and lines
+    // the form (Hardware and Options): its row's vm.cfg, as being changed
+    int form_row;                        // whose it is (-1 none)
+    char fv[N_F * 128];
+    int fcaret[N_F], focus;              // the field with the keyboard (-1 none)
+    struct ui_drop dcpu, dmmu, dboot;
+    int fauto;
+    // Create VM
+    int create;                          // its form is shown
+    char cv[N_CF * 128];
+    int ccaret[N_CF], cfocus;
+    struct ui_drop csys, ccpus;
+    int cauto, cmb_said;                 // Start at boot; the memory typed (not the system's)
+    // the look (View): 0 Proxmox's tree and tabs, 1 VMware's library and machine;
+    // VMware's page: 0 the machine, 1 its settings (Hardware), 2 (Options)
+    int view, vpage;
+    int ltab;                            // Load's tab
+    // each CPU's time busy, %, the last second (-1: c4pc does not say), and
+    // its idle ms at the last look (INFO's idle<k>)
+    int pct[MAXM * MAXC];
+    long long cidle[MAXM * MAXC];
+    // each machine's disks (INFO's blk<k>: bytes read, written, its size, what
+    // it is), and KB a second read and written, the last minute
+    int nb[MAXM], nbh[MAXM];
+    char bname[MAXM * MAXB * BNAME];
+    long long bsize[MAXM * MAXB], brd[MAXM * MAXB], bwr[MAXM * MAXB];
+    int bhr[MAXM * MAXB * HIST], bhw[MAXM * MAXB * HIST];
+    // its memory, KB, and swap, in 4 KB pages (-1: not known); the control's
+    // free and cached (its own /proc/meminfo)
+    int heap[MAXM], hused[MAXM], sslots[MAXM], sused[MAXM];
+    int m_free, m_cached;
+    // c4pc's own disks (HOST's io and diskio<k>): bytes so far, KB a second
+    int has_io, npd, nioh;
+    long long io_rd, io_wr, pdrd[MAXB], pdwr[MAXB];
+    int iohr[HIST], iohw[HIST], pdhr[MAXB * HIST], pdhw[MAXB * HIST];
+    // the PC's processors (HOST's pidle<k>): idle ms at the last look, % busy
+    // now, and all of them busy, %, the last minute
+    long long pidle[MAXP];
+    int ppct[MAXP], npp, tot[HIST], ntot;
+    // each machine's network card (INFO's net: frames in and out, bytes in
+    // and out, dropped; netip): at the last look, and bytes a second each
+    // way, the last minute; and the switch's, all of them together
+    int hasnet[MAXM], nnh[MAXM];
+    long long nrxf[MAXM], ntxf[MAXM], nrxb[MAXM], ntxb[MAXM], ndrop[MAXM];
+    int nhr[MAXM * HIST], nht[MAXM * HIST];
+    char nip[MAXM * 16];
+    int nall[HIST], nnall;
+};
+
+static struct machines *S(struct win *w) { return (struct machines *)w->st; }
+static char buf[200], info_buf[2048], host_buf[2048], cfg[2048], path[128], vmpath[96], browse[WK_PATH];
+static int thumb[SW_MAX * SH_MAX];
+static char *tabs[N_TABS];
+static char *ltabs[N_LTABS];
+static char *view_items[3];
+static char vi_prox[48], vi_vmw[48];
+static struct wk_menu view_menu[1];
+// the control C4IX's tasks and CPUs, two snapshots a second apart (cpustat.h)
+static struct cpusample cs_a, cs_b;
+static int cs_have, tpct[CPU_MAXT], tord[CPU_MAXT];
+static char logbuf[LOGW + 1];
+static int log_at[LOG_MAX], log_len[LOG_MAX];   // the Log's rows: where each starts, its length
+static char start_log[1024], why_title[64];
+static char *cpu_items[4] = { "1", "2", "4", "8" };
+static char *yn_items[2] = { "yes", "no" };
+static char *boot_items[2] = { "its system's archive", "its disk (after install in it)" };
+static char *sys_items[5] = { "C4IX, its desktop", "C4IX, its text console", "C4KE, at its shell", "C4DOS, grin and the games",
+                              "C4IX, an ISO file as its CD" };
+static char *sys_names[5] = { "c4ix", "c4ix-text", "c4ke", "c4dos", "iso" };
+static int sys_mb[5] = { 256, 128, 128, 256, 256 };
+static char *f_label[N_F] = { "Memory (MB)", "CPUs", "MMU (memory protection)", "Hard disk image", "Swap image",
+                              "CD/DVD (an ISO, pc, or none)", "Boots from", "Kernel", "Boot archive", "Kernel arguments", "Start at boot" };
+static char *c_label[N_CF] = { "Name", "System", "ISO file", "Memory (MB)", "CPUs", "Hard disk image (MB, 0: none)",
+                               "Swap image (MB, 0: none)", "Start at boot" };
+
+static int hv(int c, int a0, int a1, int a2, int a3) {
+    *(int *)R_A0 = a0; *(int *)R_A1 = a1; *(int *)R_A2 = a2; *(int *)R_A3 = a3;
+    *(int *)R_CMD = c;
+    return *(int *)R_RES;
+}
+
+static int same(char *a, char *b) { while (*a && *a == *b) { ++a; ++b; } return *a == *b; }
+static char *fv(struct machines *t, int k) { return t->fv + k * 128; }
+static char *cv(struct machines *t, int k) { return t->cv + k * 128; }
+static char *mname(struct machines *t, int k) { return t->name + k * NAMEW; }
+static int guest(struct machines *t, int k) { return k > CTL && k < t->n; }
+static int up(struct machines *t, int k) { return t->state[k] == S_RUN || t->state[k] == S_PAUSE; }
+
+// the value of "KEY value" in TEXT's lines, into OUT (W bytes): 1, or 0
+static int line_get(char *text, char *key, char *out, int w) {
+    char *p;
+    int n, k;
+    p = text; n = ui_len(key);
+    while (*p) {
+        while (*p == ' ' || *p == 9) ++p;
+        k = 0; while (k < n && p[k] == key[k]) ++k;
+        if (*p != '#' && k == n && (p[n] == ' ' || p[n] == 9 || p[n] == 10 || !p[n])) {
+            p = p + n;
+            while (*p == ' ' || *p == 9) ++p;
+            k = 0;
+            while (*p && *p != 10 && *p != 13 && k < w - 1) { out[k] = *p; ++k; ++p; }
+            while (k > 0 && (out[k - 1] == ' ' || out[k - 1] == 9)) --k;
+            out[k] = 0;
+            return 1;
+        }
+        while (*p && *p != 10) ++p;
+        if (*p) ++p;
+    }
+    out[0] = 0;
+    return 0;
+}
+static long long num_of(char *s) {
+    long long v;
+    v = 0;
+    while (*s >= '0' && *s <= '9') { v = v * 10 + *s - '0'; ++s; }
+    return v;
+}
+// "key value" of the hypervisor's info text, as a number
+static long long info_num(char *key) { line_get(info_buf, key, buf, 40); return num_of(buf); }
+
+// /vm/NAME/vm.cfg into cfg: its length, or -1
+static int cfg_read(char *name) {
+    int k;
+    upathjoin(path, 128, "/vm", name);
+    upathjoin(path, 128, path, "vm.cfg");
+    k = uslurp(path, cfg, sizeof cfg - 1);
+    if (k < 0) { cfg[0] = 0; return 0 - 1; }
+    cfg[k] = 0;
+    return k;
+}
+
+// KEY's line in /vm/NAME/vm.cfg set to VALUE (or added; taken out for an
+// empty VALUE): 1 if written
+static int cfg_set(char *name, char *key, char *value) {
+    char *out, *p, *q;
+    int n, fd, done, k;
+    if (cfg_read(name) < 0) return 0;
+    if (!(out = (char *)ualloc(sizeof cfg + 256))) return 0;
+    n = ui_len(key);
+    p = cfg; q = out; done = 0;
+    while (*p) {
+        k = 0; while (k < n && p[k] == key[k]) ++k;
+        if (k == n && (p[n] == ' ' || p[n] == 9 || p[n] == 10) && !done) {
+            if (value[0]) { ui_cpy(q, key); ui_cat(q, " "); ui_cat(q, value); ui_cat(q, "\n"); }
+            else *q = 0;
+            q = q + ui_len(q);
+            done = 1;
+            while (*p && *p != 10) ++p;
+            if (*p) ++p;
+        } else {
+            while (*p && *p != 10) { *q = *p; ++q; ++p; }
+            if (*p) { *q = *p; ++q; ++p; }
+        }
+    }
+    *q = 0;
+    if (!done && value[0]) { if (q > out && q[-1] != 10) ui_cat(out, "\n"); ui_cat(out, key); ui_cat(out, " "); ui_cat(out, value); ui_cat(out, "\n"); }
+    if ((fd = uopen(path, O_WR + O_CREATE + O_TRUNCATE)) < 0) { free(out); return 0; }
+    write(fd, out, ui_len(out));
+    uclose(fd);
+    free(out);
+    return 1;
+}
+
+// ---- the counters (INFO's and HOST's), read each second ----
+
+// past spaces, a number: its value into *V, and where it ends
+static char *num_at(char *p, long long *v) {
+    while (*p == ' ') ++p;
+    *v = 0;
+    while (*p >= '0' && *p <= '9') { *v = *v * 10 + *p - '0'; ++p; }
+    return p;
+}
+// a value onto history H, which holds N (the caller counts)
+static void hpush(int *h, int n, int v) {
+    int i;
+    if (n < HIST) { h[n] = v; return; }
+    i = 0; while (i < HIST - 1) { h[i] = h[i + 1]; ++i; }
+    h[HIST - 1] = v;
+}
+// KB a second, from a count of bytes then and now, DT ms apart
+static int kbs(long long now, long long then, int dt) {
+    if (dt <= 0 || !then || now < then) return 0;
+    return (int)(((now - then) * 1000 / dt) / 1024);
+}
+// the share of DT ms that was not idle, from idle ms then and now; -1 unknown
+static int busy_pct(long long now, long long then, int dt) {
+    int p;
+    if (dt <= 0 || !then || now < then) return 0 - 1;
+    p = 100 - (int)((now - then) * 100 / dt);
+    return p < 0 ? 0 : p > 100 ? 100 : p;
+}
+// row K's counters: nothing known yet
+static void row_clear(struct machines *t, int k) {
+    int c;
+    c = 0; while (c < MAXC) { t->pct[k * MAXC + c] = 0 - 1; t->cidle[k * MAXC + c] = 0; ++c; }
+    c = 0; while (c < MAXB) { t->brd[k * MAXB + c] = 0; t->bwr[k * MAXB + c] = 0; t->bsize[k * MAXB + c] = 0; ++c; }
+    t->nb[k] = 0; t->nbh[k] = 0;
+    t->heap[k] = 0 - 1; t->hused[k] = 0 - 1; t->sslots[k] = 0 - 1; t->sused[k] = 0 - 1;
+    t->hasnet[k] = 0; t->nnh[k] = 0; t->nrxb[k] = 0; t->ntxb[k] = 0;
+}
+// row J's counters into row I (a row gone from the list: those after it move up)
+static void row_move(struct machines *t, int i, int j) {
+    memcpy((char *)(t->pct + i * MAXC), (char *)(t->pct + j * MAXC), MAXC * sizeof(int));
+    memcpy((char *)(t->cidle + i * MAXC), (char *)(t->cidle + j * MAXC), MAXC * sizeof(long long));
+    memcpy(t->bname + i * MAXB * BNAME, t->bname + j * MAXB * BNAME, MAXB * BNAME);
+    memcpy((char *)(t->bsize + i * MAXB), (char *)(t->bsize + j * MAXB), MAXB * sizeof(long long));
+    memcpy((char *)(t->brd + i * MAXB), (char *)(t->brd + j * MAXB), MAXB * sizeof(long long));
+    memcpy((char *)(t->bwr + i * MAXB), (char *)(t->bwr + j * MAXB), MAXB * sizeof(long long));
+    memcpy((char *)(t->bhr + i * MAXB * HIST), (char *)(t->bhr + j * MAXB * HIST), MAXB * HIST * sizeof(int));
+    memcpy((char *)(t->bhw + i * MAXB * HIST), (char *)(t->bhw + j * MAXB * HIST), MAXB * HIST * sizeof(int));
+    t->nb[i] = t->nb[j]; t->nbh[i] = t->nbh[j];
+    t->heap[i] = t->heap[j]; t->hused[i] = t->hused[j]; t->sslots[i] = t->sslots[j]; t->sused[i] = t->sused[j];
+    t->hasnet[i] = t->hasnet[j]; t->nnh[i] = t->nnh[j];
+    t->nrxf[i] = t->nrxf[j]; t->ntxf[i] = t->ntxf[j]; t->nrxb[i] = t->nrxb[j]; t->ntxb[i] = t->ntxb[j]; t->ndrop[i] = t->ndrop[j];
+    memcpy((char *)(t->nhr + i * HIST), (char *)(t->nhr + j * HIST), HIST * sizeof(int));
+    memcpy((char *)(t->nht + i * HIST), (char *)(t->nht + j * HIST), HIST * sizeof(int));
+    memcpy(t->nip + i * 16, t->nip + j * 16, 16);
+}
+// row K's memory and disks from info_buf (INFO's heap, heapused, swapslots,
+// swapused, blk<k>): the disks' KB a second onto their histories
+static void extras_from_info(struct machines *t, int k, int dt) {
+    int b, at;
+    long long rd, wr, sz;
+    char key[12], *p;
+    t->heap[k] = line_get(info_buf, "heap", buf, 30) ? (int)num_of(buf) : 0 - 1;
+    t->hused[k] = line_get(info_buf, "heapused", buf, 30) ? (int)num_of(buf) : 0 - 1;
+    t->sslots[k] = line_get(info_buf, "swapslots", buf, 30) ? (int)num_of(buf) : 0 - 1;
+    t->sused[k] = line_get(info_buf, "swapused", buf, 30) ? (int)num_of(buf) : 0 - 1;
+    b = 0;
+    while (b < MAXB) {
+        ui_cpy(key, "blk"); ui_num(key + 3, b);
+        if (!line_get(info_buf, key, buf, 180)) break;
+        p = num_at(buf, &rd); p = num_at(p, &wr); p = num_at(p, &sz);
+        while (*p == ' ') ++p;
+        at = k * MAXB + b;
+        ui_ncpy(t->bname + at * BNAME, p, BNAME - 1);
+        hpush(t->bhr + at * HIST, t->nbh[k], kbs(rd, t->brd[at], dt));
+        hpush(t->bhw + at * HIST, t->nbh[k], kbs(wr, t->bwr[at], dt));
+        t->brd[at] = rd; t->bwr[at] = wr; t->bsize[at] = sz;
+        ++b;
+    }
+    t->nb[k] = b;
+    if (b && t->nbh[k] < HIST) ++t->nbh[k];
+}
+// bytes a second, from a count then and now, DT ms apart (THEN -1: no look yet)
+static int bps(long long now, long long then, int dt) {
+    if (dt <= 0 || then < 0 || now < then) return 0;
+    return (int)((now - then) * 1000 / dt);
+}
+// row K's network card from info_buf (INFO's net, netip): its bytes a
+// second each way onto their histories
+static void net_from_info(struct machines *t, int k, int dt) {
+    long long fi, fo, bi, bo, dr;
+    char *p;
+    if (!line_get(info_buf, "net", buf, 120)) { t->hasnet[k] = 0; return; }
+    p = num_at(buf, &fi); p = num_at(p, &fo); p = num_at(p, &bi); p = num_at(p, &bo); p = num_at(p, &dr);
+    hpush(t->nhr + k * HIST, t->nnh[k], bps(bi, t->hasnet[k] ? t->nrxb[k] : 0 - 1, dt));
+    hpush(t->nht + k * HIST, t->nnh[k], bps(bo, t->hasnet[k] ? t->ntxb[k] : 0 - 1, dt));
+    if (t->nnh[k] < HIST) ++t->nnh[k];
+    t->nrxf[k] = fi; t->ntxf[k] = fo; t->nrxb[k] = bi; t->ntxb[k] = bo; t->ndrop[k] = dr;
+    t->hasnet[k] = 1;
+    if (!line_get(info_buf, "netip", t->nip + k * 16, 16)) t->nip[k * 16] = 0;
+}
+// the control C4IX's own: /proc/meminfo's heap, used, free, cached and swap
+// (KB), and each of its CPUs' time busy and its tasks' shares (cpustat.h)
+static char meminfo[1024];
+static void control_own(struct machines *t) {
+    int n, c, sys;
+    n = uslurp("/proc/meminfo", meminfo, sizeof meminfo - 1);
+    if (n > 0) {
+        meminfo[n] = 0;
+        if (line_get(meminfo, "heap", buf, 30)) t->heap[CTL] = (int)num_of(buf);
+        if (line_get(meminfo, "used", buf, 30)) t->hused[CTL] = (int)num_of(buf);
+        t->m_free = line_get(meminfo, "free", buf, 30) ? (int)num_of(buf) : 0 - 1;
+        t->m_cached = line_get(meminfo, "cached", buf, 30) ? (int)num_of(buf) : 0 - 1;
+        if (line_get(meminfo, "swap", buf, 30)) {
+            t->sslots[CTL] = (int)num_of(buf) / 4;
+            t->sused[CTL] = line_get(meminfo, "swapfree", buf, 30) ? t->sslots[CTL] - (int)num_of(buf) / 4 : 0 - 1;
+        }
+    }
+    if (cs_have) memcpy((char *)&cs_a, (char *)&cs_b, sizeof cs_b);
+    if (cpu_sample(&cs_b) < 0) return;
+    if (cs_have) {
+        c = 0;
+        while (c < cs_b.h.ncpu && c < MAXC) { t->pct[CTL * MAXC + c] = cpu_load(&cs_a, &cs_b, c); ++c; }
+        cpu_shares(&cs_a, &cs_b, tpct, &sys);
+    }
+    cs_have = 1;
+}
+// c4pc's own disks (HOST's io, diskio<k>) and the PC's processors (pidle<k>,
+// and CPU 0's uptime and idle, which an older c4pc has alone): onto their
+// histories, and all of them busy, %, onto tot
+static void host_counters(struct machines *t, int dt) {
+    int b, c, n, sum, cpu0;
+    long long rd, wr, v;
+    char key[12], *p;
+    n = t->nioh;
+    t->has_io = line_get(host_buf, "io", buf, 60);
+    if (t->has_io) {
+        p = num_at(buf, &rd); num_at(p, &wr);
+        hpush(t->iohr, n, kbs(rd, t->io_rd, dt)); hpush(t->iohw, n, kbs(wr, t->io_wr, dt));
+        t->io_rd = rd; t->io_wr = wr;
+    }
+    b = 0;
+    while (b < MAXB) {
+        ui_cpy(key, "diskio"); ui_num(key + 6, b);
+        if (!line_get(host_buf, key, buf, 60)) break;
+        p = num_at(buf, &rd); num_at(p, &wr);
+        hpush(t->pdhr + b * HIST, n, kbs(rd, t->pdrd[b], dt)); hpush(t->pdhw + b * HIST, n, kbs(wr, t->pdwr[b], dt));
+        t->pdrd[b] = rd; t->pdwr[b] = wr;
+        ++b;
+    }
+    t->npd = b;
+    if ((t->has_io || b) && t->nioh < HIST) ++t->nioh;
+    c = 0;
+    while (c < MAXP) {
+        ui_cpy(key, "pidle"); ui_num(key + 5, c);
+        if (!line_get(host_buf, key, buf, 40)) break;
+        v = num_of(buf);
+        t->ppct[c] = busy_pct(v, t->pidle[c], dt);
+        t->pidle[c] = v;
+        ++c;
+    }
+    t->npp = c;
+    // all of them busy: their mean; or CPU 0's alone
+    cpu0 = t->nchist[0] ? t->chist[t->nchist[0] - 1] : 0;
+    sum = 0; n = 0; c = 0;
+    while (c < t->npp) { if (t->ppct[c] >= 0) { sum = sum + t->ppct[c]; ++n; } ++c; }
+    hpush(t->tot, t->ntot, n ? sum / n : cpu0);
+    if (t->ntot < HIST) ++t->ntot;
+}
+
+// the machine called NAME in the list, or a new row for it
+static int row_of(struct machines *t, char *name) {
+    int k;
+    k = CTL + 1;
+    while (k < t->n) { if (same(mname(t, k), name)) return k; ++k; }
+    if (t->n >= MAXM) return 0 - 1;
+    k = t->n;
+    ++t->n;
+    ui_cpy(mname(t, k), name);
+    mname(t, k)[NAMEW - 1] = 0;
+    t->id[k] = 0; t->state[k] = S_NONE; t->mb[k] = 0; t->cfg[k] = 0; t->cyc[k] = 0; t->rate[k] = 0;
+    t->nhist[k] = 0; t->nchist[k] = 0; t->ncpu[k] = 1;
+    row_clear(t, k);
+    return k;
+}
+
+// a value onto history H (N so far, HIST at most)
+static void hist_add(int *h, int *n, int v) {
+    int i;
+    if (*n < HIST) { h[*n] = v; ++*n; return; }
+    i = 0; while (i < HIST - 1) { h[i] = h[i + 1]; ++i; }
+    h[HIST - 1] = v;
+}
+// where row K's CPUs' next values go in their histories: the next place,
+// or, the minute full, the last, everything moved back one first
+static int cpus_slot(struct machines *t, int k) {
+    int c, i;
+    if (t->nchist[k] < HIST) return t->nchist[k];
+    c = 0;
+    while (c < MAXC) {
+        i = 0;
+        while (i < HIST - 1) { t->chist[(k * MAXC + c) * HIST + i] = t->chist[(k * MAXC + c) * HIST + i + 1]; ++i; }
+        ++c;
+    }
+    t->nchist[k] = HIST - 1;
+    return HIST - 1;
+}
+// row K's CPUs from info_buf: their instructions since the last look, a
+// second, onto their histories
+static void cpus_from_info(struct machines *t, int k, int dt) {
+    int c, nc, at;
+    long long v;
+    at = cpus_slot(t, k);
+    nc = 0; c = 0;
+    while (c < MAXC) {
+        ui_cpy(buf, "cpu"); ui_num(buf + 3, c);
+        line_get(info_buf, buf, buf + 100, 40);
+        if (!buf[100]) break;
+        v = num_of(buf + 100);
+        if (dt > 0 && t->ccyc[k * MAXC + c] && v >= t->ccyc[k * MAXC + c])
+            t->chist[(k * MAXC + c) * HIST + at] = (int)((v - t->ccyc[k * MAXC + c]) / dt);
+        else t->chist[(k * MAXC + c) * HIST + at] = 0;
+        t->ccyc[k * MAXC + c] = v;
+        // its time busy: from its idle ms (idle<k>), where c4pc says
+        ui_cpy(buf, "idle"); ui_num(buf + 4, c);
+        if (line_get(info_buf, buf, buf + 100, 40)) {
+            v = num_of(buf + 100);
+            t->pct[k * MAXC + c] = busy_pct(v, t->cidle[k * MAXC + c], dt);
+            t->cidle[k * MAXC + c] = v;
+        } else t->pct[k * MAXC + c] = 0 - 1;
+        ++c; ++nc;
+    }
+    t->ncpu[k] = nc ? nc : 1;
+    line_get(info_buf, "processor", buf, 20);
+    t->proc[k] = buf[0] ? (int)num_of(buf) : 0;
+    ++t->nchist[k];
+}
+
+// The list again: the configured machines, then the made ones; each made
+// one's instructions a second since the last look, and its CPUs'; the
+// control C4IX's; c4pc's CPU 0's time busy
+static void refresh(struct machines *t) {
+    int k, id, n, now, dt, st, i;
+    long long c, up0, idle0;
+    char nm[64];
+    now = __time();
+    dt = t->at_ms ? now - t->at_ms : 0;
+    t->at_ms = now;
+    if (t->n < 2) {
+        t->n = 2;
+        ui_cpy(mname(t, 0), "c4pc"); ui_cpy(mname(t, CTL), "control");
+        t->ncpu[0] = 1; t->ncpu[CTL] = 1; t->state[CTL] = S_RUN; t->id[CTL] = 0;
+    }
+    k = CTL + 1; while (k < t->n) { t->id[k] = 0; t->state[k] = S_NONE; t->cfg[k] = 0; ++k; }
+    i = 0;
+    while (ureaddir("/vm", i, nm) >= 0) {
+        if (nm[0] != '.' && cfg_read(nm) >= 0 && (k = row_of(t, nm)) > CTL) {
+            t->cfg[k] = 1;
+            line_get(cfg, "mb", buf, 16);
+            t->mb[k] = buf[0] ? uatoi(buf) : 256;
+        }
+        ++i;
+    }
+    n = *(int *)R_COUNT;
+    id = 1;
+    while (id < n) {
+        st = hv(C_STATE, id, 0, 0, 0);
+        if (st > 0 && hv(C_INFO, id, (int)info_buf, sizeof info_buf, 0) >= 0) {
+            line_get(info_buf, "name", nm, NAMEW);
+            if ((k = row_of(t, nm)) > CTL) {
+                t->id[k] = id; t->state[k] = st;
+                t->mb[k] = (int)info_num("mb");
+                c = info_num("cycles");
+                t->rate[k] = st == S_RUN && dt > 0 && t->cyc[k] && c >= t->cyc[k] ? (int)((c - t->cyc[k]) / dt) : 0;
+                t->cyc[k] = c;
+                if (st == S_RUN) { cpus_from_info(t, k, dt); extras_from_info(t, k, dt); net_from_info(t, k, dt); }
+                else t->hasnet[k] = 0;
+            }
+        }
+        ++id;
+    }
+    // the control C4IX: its CPUs
+    if (hv(C_INFO, 0, (int)info_buf, sizeof info_buf, 0) >= 0) {
+        t->mb[CTL] = (int)info_num("mb");
+        cpus_from_info(t, CTL, dt);
+        extras_from_info(t, CTL, dt);
+        net_from_info(t, CTL, dt);
+        control_own(t);
+        c = 0; i = 0; while (i < t->ncpu[CTL]) { c = c + t->ccyc[CTL * MAXC + i]; ++i; }
+        t->rate[CTL] = dt > 0 && t->cyc[CTL] && c >= t->cyc[CTL] ? (int)((c - t->cyc[CTL]) / dt) : 0;
+        t->cyc[CTL] = c;
+    }
+    // c4pc's CPU 0: the share of the time it was busy
+    if (hv(C_HOST, (int)host_buf, sizeof host_buf, 0, 0) >= 0) {
+        line_get(host_buf, "uptime", buf, 30); up0 = num_of(buf);
+        line_get(host_buf, "idle", buf, 30); idle0 = num_of(buf);
+        i = cpus_slot(t, 0);
+        t->chist[i] = t->up0 && up0 > t->up0 ? (int)(100 - ((idle0 - t->idle0) * 100) / (up0 - t->up0)) : 0;
+        ++t->nchist[0];
+        t->up0 = up0; t->idle0 = idle0;
+        host_counters(t, dt);
+    } else host_buf[0] = 0;
+    // a machine gone from both (its vm.cfg removed, deleted): out of the list
+    k = CTL + 1;
+    while (k < t->n) {
+        if (!t->cfg[k] && !t->id[k]) {
+            i = k;
+            while (i < t->n - 1) {
+                ui_cpy(mname(t, i), mname(t, i + 1));
+                t->id[i] = t->id[i + 1]; t->state[i] = t->state[i + 1]; t->mb[i] = t->mb[i + 1]; t->cfg[i] = t->cfg[i + 1];
+                t->cyc[i] = t->cyc[i + 1]; t->rate[i] = t->rate[i + 1]; t->nhist[i] = t->nhist[i + 1];
+                t->ncpu[i] = t->ncpu[i + 1]; t->nchist[i] = t->nchist[i + 1]; t->proc[i] = t->proc[i + 1];
+                memcpy((char *)(t->hist + i * HIST), (char *)(t->hist + (i + 1) * HIST), HIST * sizeof(int));
+                memcpy((char *)(t->chist + i * MAXC * HIST), (char *)(t->chist + (i + 1) * MAXC * HIST), MAXC * HIST * sizeof(int));
+                memcpy((char *)(t->ccyc + i * MAXC), (char *)(t->ccyc + (i + 1) * MAXC), MAXC * sizeof(long long));
+                row_move(t, i, i + 1);
+                ++i;
+            }
+            --t->n;
+            if (t->sel >= t->n) t->sel = t->n - 1;
+            if (t->form_row >= k) t->form_row = 0 - 1;
+        } else ++k;
+    }
+    k = 1;
+    while (k < t->n) { hist_add(t->hist + k * HIST, t->nhist + k, t->rate[k]); ++k; }
+    // the switch's traffic: every card's bytes in, a second (what each sends another receives)
+    c = 0; k = CTL;
+    while (k < t->n) { if (t->hasnet[k] && t->nnh[k]) c = c + t->nhr[k * HIST + t->nnh[k] - 1]; ++k; }
+    hpush(t->nall, t->nnall, (int)c);
+    if (t->nnall < HIST) ++t->nnall;
+}
+
+// the chosen machine's screen into the images, at the size the page last
+// had for it (Summary's or Console's), in strips that each fit the
+// display's command ring
+static void grab(struct machines *t) {
+    int k, s, id;
+    t->shown = 0 - 1;
+    if (t->sel < CTL || (t->view ? t->vpage != 0 : t->tab > T_CON) || t->sw < 32 || t->sh < STRIP) return;
+    if (t->sel > CTL && !up(t, t->sel)) return;
+    id = t->sel == CTL ? 0 : t->id[t->sel];
+    if (hv(C_THUMB, id, (int)thumb, t->sw, t->sh) < 0) return;
+    s = 0; k = 0;
+    while (s < t->sh) { d_imgdef(IMG_ID + k, t->sw, STRIP, thumb + s * t->sw); s = s + STRIP; ++k; }
+    t->shown = t->sel;
+}
+
+static void say(struct machines *t, char *s) { ui_cpy(t->status, s); }
+
+// `vm ARGS...` in the background: its id, or -1
+static int run_vm(struct machines *t, char *a1, char *a2) {
+    char *av[4];
+    int id;
+    if (!vmpath[0] && !desk_which("vm", vmpath)) ui_cpy(vmpath, "/bin/vm");
+    av[0] = "vm"; av[1] = a1; av[2] = a2; av[3] = 0;
+    id = spawn(vmpath, a2 ? 3 : 2, av);
+    return id;
+}
+
+static int not_guest(struct machines *t, int k) {
+    if (k == 0) { say(t, "c4pc is the PC: there is nothing to do to it here."); return 1; }
+    if (k == CTL) { say(t, "The control C4IX is this one: Go > Shut Down or Restart."); return 1; }
+    return k >= t->n;
+}
+
+static void start_one(struct machines *t, int k) {
+    int fd, o1, o2;
+    if (not_guest(t, k) || up(t, k)) return;
+    if (t->pid) { say(t, "Wait: another machine is being started."); return; }
+    if (!t->cfg[k] && t->id[k]) {                       // made by `vm new`: as it was made
+        if (hv(C_START, t->id[k], 0, 0, 0) < 0) say(t, "It did not start: is there memory for it?");
+        else { ui_cpy(t->status, mname(t, k)); ui_cat(t->status, ": started"); }
+        return;
+    }
+    // from its vm.cfg, as it says now: what was made of it before, gone first
+    if (t->id[k]) hv(C_DELETE, t->id[k], 0, 0, 0);
+    // what vm up says, into /vm/NAME/start.log (its output and errors)
+    upathjoin(path, 128, "/vm", mname(t, k));
+    upathjoin(path, 128, path, "start.log");
+    fd = uopen(path, O_WR + O_CREATE + O_TRUNCATE);
+    if (fd >= 0) { o1 = udup(1); o2 = udup(2); udup2(fd, 1); udup2(fd, 2); }
+    t->pid = run_vm(t, "up", mname(t, k));
+    if (fd >= 0) { udup2(o1, 1); udup2(o2, 2); uclose(o1); uclose(o2); uclose(fd); }
+    if (t->pid < 0) { t->pid = 0; say(t, "vm did not run (is /bin/vm there?)"); return; }
+    ui_cpy(t->job, mname(t, k));
+    ui_cpy(t->status, mname(t, k)); ui_cat(t->status, ": starting (vm up reads its kernel and boot archive)...");
+}
+
+static void stop_one(struct machines *t, int k, int now) {
+    if (not_guest(t, k) || !up(t, k)) return;
+    hv(C_STOP, t->id[k], now, 0, 0);
+    ui_cpy(t->status, mname(t, k)); ui_cat(t->status, now ? ": stopped" : ": shutting down (SIGTERM, as the power button)");
+}
+
+// Pause, or Resume a paused one
+static void pause_one(struct machines *t, int k) {
+    if (not_guest(t, k)) return;
+    ui_cpy(t->status, mname(t, k));
+    if (t->state[k] == S_PAUSE) ui_cat(t->status, hv(C_RESUME, t->id[k], 0, 0, 0) < 0 ? ": not resumed" : ": resumed");
+    else if (t->state[k] == S_RUN) ui_cat(t->status, hv(C_PAUSE, t->id[k], 0, 0, 0) < 0 ? ": not paused" : ": paused (Resume goes on)");
+    else ui_cat(t->status, ": not running");
+}
+static void attach_one(struct machines *t, int k) {
+    if (not_guest(t, k)) return;
+    if (t->state[k] == S_RUN) hv(C_ATTACH, t->id[k], 0, 0, 0);
+    else say(t, t->state[k] == S_PAUSE ? "It is paused: Resume it first." : "It is not running: Start it first.");
+}
+
+// Delete: asked first
+static void delete_ask(struct win *w, int k) {
+    struct machines *t;
+    t = S(w);
+    if (not_guest(t, k)) return;
+    if (up(t, k)) { msgbox(w, mname(t, k), "Stop it first: a machine that runs, or is paused, is not deleted.", 0, A_NONE); return; }
+    ui_cpy(why_title, "Delete "); ui_cat(why_title, mname(t, k));
+    ui_cpy(start_log, "Delete "); ui_cat(start_log, mname(t, k));
+    ui_cat(start_log, "? /vm/"); ui_cat(start_log, mname(t, k));
+    ui_cat(start_log, " is removed -- its vm.cfg and its disk images -- and cannot be had back.");
+    msgbox(w, why_title, start_log, 1, A_DEL);
+}
+// the chosen machine gone: out of the hypervisor, /vm/NAME's files, it
+static void delete_one(struct machines *t, int k) {
+    char dir[96], f[64];
+    int n;
+    if (not_guest(t, k) || up(t, k)) return;
+    if (t->id[k] && hv(C_DELETE, t->id[k], 0, 0, 0) < 0) { say(t, "It could not be taken out of the hypervisor."); return; }
+    upathjoin(dir, 96, "/vm", mname(t, k));
+    n = 0;
+    while (ureaddir(dir, 0, f) >= 0 && n < 1000) {
+        upathjoin(path, 128, dir, f);
+        if (uunlink(path) < 0) { ui_cpy(t->status, path); ui_cat(t->status, " could not be removed"); return; }
+        ++n;
+    }
+    uunlink(dir);
+    __c4_opcode(0, 0, 0, 252);              // sync (SYS_SYNC)
+    ui_cpy(t->status, mname(t, k)); ui_cat(t->status, ": deleted");
+    t->form_row = 0 - 1;
+    refresh(t);
+    if (t->sel >= t->n) t->sel = t->n - 1;
+}
+
+// ---- the form: Hardware and Options ----
+
+static int drop_of(struct ui_drop *d, char *v, char **items, int n) {
+    int k;
+    d->items = items; d->n = n; d->open = 0; d->hover = 0; d->sel = 0;
+    k = 0; while (k < n) { if (same(items[k], v)) d->sel = k; ++k; }
+    return d->sel;
+}
+// row K's vm.cfg into the form
+static void form_load(struct machines *t, int k) {
+    int i;
+    t->form_row = k; t->focus = 0 - 1;
+    i = 0; while (i < N_F) { fv(t, i)[0] = 0; t->fcaret[i] = 0; ++i; }
+    if (!guest(t, k) || !t->cfg[k] || cfg_read(mname(t, k)) < 0) return;
+    line_get(cfg, "mb", fv(t, F_MB), 16); if (!fv(t, F_MB)[0]) ui_cpy(fv(t, F_MB), "256");
+    line_get(cfg, "cpus", buf, 8); if (!buf[0]) ui_cpy(buf, "1");
+    drop_of(&t->dcpu, buf, cpu_items, 4);
+    line_get(cfg, "mmu", buf, 8); drop_of(&t->dmmu, same(buf, "no") ? "no" : "yes", yn_items, 2);
+    line_get(cfg, "disk", fv(t, F_DISK), 128);
+    line_get(cfg, "swap", fv(t, F_SWAP), 128);
+    line_get(cfg, "cdrom", fv(t, F_CD), 128);
+    line_get(cfg, "boot", fv(t, F_ARCH), 128);
+    drop_of(&t->dboot, "", boot_items, 2); t->dboot.sel = same(fv(t, F_ARCH), "-") ? 1 : 0;
+    line_get(cfg, "kernel", fv(t, F_KERNEL), 128);
+    line_get(cfg, "args", fv(t, F_ARGS), 128);
+    line_get(cfg, "autostart", buf, 8); t->fauto = same(buf, "yes");
+    i = 0; while (i < N_F) { t->fcaret[i] = ui_len(fv(t, i)); ++i; }
+}
+static int is_path_field(int f) { return f == F_DISK || f == F_SWAP || f == F_CD || f == F_KERNEL || f == F_ARCH; }
+static int is_drop_field(int f) { return f == F_CPUS || f == F_MMU || f == F_BOOT; }
+static struct ui_drop *drop_for(struct machines *t, int f) { return f == F_CPUS ? &t->dcpu : f == F_MMU ? &t->dmmu : &t->dboot; }
+// does field F hold what it may: the memory a number from 16 to 1024; a
+// file named, one there (pc and none for the CD)
+static int field_ok(struct machines *t, int f) {
+    int st[4];
+    char *v;
+    v = fv(t, f);
+    if (f == F_MB) return ui_num_ok(v, 16, 1024);
+    if (!is_path_field(f) || !v[0]) return f != F_KERNEL;
+    if (f == F_CD && (same(v, "pc") || same(v, "none"))) return 1;
+    if (f == F_ARCH && same(v, "-")) return 1;
+    return ustat(v, st) >= 0 && st[0] == 2;
+}
+// the form's fields of tab TAB: the first and last
+static void tab_fields(int tab, int *first, int *last) {
+    if (tab == 2) { *first = F_MB; *last = F_CD; } else { *first = F_BOOT; *last = F_AUTO; }
+}
+// "Boots from": DISK, boot - and --root hd0p1 first in args; or the system's
+// archive again, and no --root. Into the form's ARGS and ARCH
+static void bootfrom_args(struct machines *t, int disk) {
+    char out[220], *p, sys[40];
+    int k, n0;
+    out[0] = 0;
+    if (disk) ui_cpy(out, "--root hd0p1");
+    p = fv(t, F_ARGS);
+    while (*p) {
+        while (*p == ' ') ++p;
+        if (!*p) break;
+        k = 0; while (p[k] && p[k] != ' ') ++k;
+        if (k == 6 && !memcmp(p, "--root", 6)) { p = p + k; while (*p == ' ') ++p; while (*p && *p != ' ') ++p; continue; }
+        if (out[0]) ui_cat(out, " ");
+        n0 = ui_len(out);
+        if (n0 + k < 126) { memcpy(out + n0, p, k); out[n0 + k] = 0; }
+        p = p + k;
+    }
+    ui_ncpy(fv(t, F_ARGS), out, 127);
+    if (disk) ui_cpy(fv(t, F_ARCH), "-");
+    else {
+        cfg_read(mname(t, t->form_row));
+        line_get(cfg, "system", sys, 40);
+        ui_cpy(fv(t, F_ARCH), same(sys, "c4dos") ? "/vm/images/c4dos.tar" : "/vm/images/c4ix.tar");
+    }
+    t->fcaret[F_ARGS] = ui_len(fv(t, F_ARGS)); t->fcaret[F_ARCH] = ui_len(fv(t, F_ARCH));
+}
+// Apply: the form's values into vm.cfg (each field that holds what it may)
+static void form_apply(struct machines *t) {
+    char *nm;
+    int f, bad;
+    if (!guest(t, t->form_row)) return;
+    nm = mname(t, t->form_row);
+    bad = 0; f = 0;
+    while (f < N_F) { if (!is_drop_field(f) && f != F_AUTO && !field_ok(t, f)) bad = 1; ++f; }
+    if (bad) { say(t, "Not written: a field edged in red holds what it may not."); return; }
+    cfg_set(nm, "mb", fv(t, F_MB));
+    cfg_set(nm, "cpus", cpu_items[t->dcpu.sel]);
+    cfg_set(nm, "mmu", yn_items[t->dmmu.sel]);
+    cfg_set(nm, "disk", fv(t, F_DISK)[0] ? fv(t, F_DISK) : "");
+    cfg_set(nm, "swap", fv(t, F_SWAP));
+    cfg_set(nm, "cdrom", fv(t, F_CD)[0] && !same(fv(t, F_CD), "none") ? fv(t, F_CD) : "");
+    cfg_set(nm, "kernel", fv(t, F_KERNEL));
+    cfg_set(nm, "boot", fv(t, F_ARCH)[0] ? fv(t, F_ARCH) : "-");
+    cfg_set(nm, "args", fv(t, F_ARGS));
+    if (!cfg_set(nm, "autostart", t->fauto ? "yes" : "no")) { say(t, "vm.cfg was not written."); return; }
+    ui_cpy(t->status, nm); ui_cat(t->status, up(t, t->form_row) ? ": written, for its next start" : ": written");
+    form_load(t, t->form_row);
+}
+
+// ---- Create VM ----
+
+static void create_open(struct machines *t) {
+    int i;
+    t->create = 1; t->cfocus = CF_NAME; t->cauto = 0; t->cmb_said = 0;
+    i = 0; while (i < N_CF) { cv(t, i)[0] = 0; t->ccaret[i] = 0; ++i; }
+    drop_of(&t->csys, "", sys_items, 5); t->csys.sel = 0;
+    drop_of(&t->ccpus, "1", cpu_items, 4);
+    ui_cpy(cv(t, CF_MB), "256"); ui_cpy(cv(t, CF_DISK), "0"); ui_cpy(cv(t, CF_SWAP), "0");
+    i = 0; while (i < N_CF) { t->ccaret[i] = ui_len(cv(t, i)); ++i; }
+}
+static int good_name(char *s) {
+    int k;
+    k = 0;
+    while (s[k]) {
+        if (!((s[k] >= 'a' && s[k] <= 'z') || (s[k] >= 'A' && s[k] <= 'Z') || (s[k] >= '0' && s[k] <= '9') || s[k] == '-' || s[k] == '_')) return 0;
+        ++k;
+    }
+    return k > 0 && k < 24 && !same(s, "images") && !same(s, "control");
+}
+static int cfield_ok(struct machines *t, int f) {
+    int st[4];
+    if (f == CF_NAME) {
+        // letters and digits, and no machine of that name already
+        if (!good_name(cv(t, f))) return 0;
+        upathjoin(path, 128, "/vm", cv(t, f));
+        return ureaddir(path, 0, buf) < 0;
+    }
+    if (f == CF_ISO) return t->csys.sel != 4 || (ustat(cv(t, f), st) >= 0 && st[0] == 2);
+    if (f == CF_MB) return ui_num_ok(cv(t, f), 16, 1024);
+    if (f == CF_DISK) return ui_num_ok(cv(t, f), 0, 2047);
+    if (f == CF_SWAP) return ui_num_ok(cv(t, f), 0, 2048);
+    return 1;
+}
+static void create_go(struct machines *t) {
+    char cmd[300];
+    int f;
+    f = 0;
+    while (f < N_CF) { if (!cfield_ok(t, f)) { ui_cpy(t->status, "Not made: "); ui_cat(t->status, c_label[f]); ui_cat(t->status, " is not right (edged in red)."); return; } ++f; }
+    // in a Terminal: the image being written shows there, and any error
+    ui_cpy(cmd, "vm create "); ui_cat(cmd, cv(t, CF_NAME)); ui_cat(cmd, " "); ui_cat(cmd, cv(t, CF_MB));
+    ui_cat(cmd, " "); ui_cat(cmd, cv(t, CF_DISK)); ui_cat(cmd, " ");
+    ui_cat(cmd, t->csys.sel == 4 ? cv(t, CF_ISO) : sys_names[t->csys.sel]);
+    if (t->ccpus.sel) { ui_cat(cmd, " cpus="); ui_cat(cmd, cpu_items[t->ccpus.sel]); }
+    if (uatoi(cv(t, CF_SWAP)) > 0) { ui_cat(cmd, " swap="); ui_cat(cmd, cv(t, CF_SWAP)); }
+    if (t->cauto) ui_cat(cmd, " autostart");
+    run_command(cmd);
+    t->create = 0;
+    ui_cpy(t->status, cv(t, CF_NAME)); ui_cat(t->status, ": being made in a Terminal; then Start.");
+}
+
+// Shut Down or Restart (CMD) from the Go menu while machines run: they
+// shut down first, in Machines' window, each as its power button asks,
+// with how it goes; then CMD. 1 if it was taken so, 0 if none run
+int machines_before_power(char *cmd) {
+    int n, id, st, i;
+    struct win *w;
+    struct machines *t;
+    if (!(__c4_info() & C4I_HV_BIT)) return 0;
+    if (__c4_info() & 0x80000) uioperm(UIOPERM_DEV);
+    n = 0; id = 1;
+    while (id < *(int *)R_COUNT) {
+        st = hv(C_STATE, id, 0, 0, 0);
+        if (st == S_RUN || st == S_PAUSE) ++n;
+        ++id;
+    }
+    if (!n) return 0;
+    if ((i = machines_open()) < 0) return 0;
+    w = win_get(i);
+    t = S(w);
+    ui_ncpy(t->power_cmd, cmd, 15);
+    t->power = now_ms();
+    if (!t->power) t->power = 1;
+    id = 1;
+    while (id < *(int *)R_COUNT) {
+        st = hv(C_STATE, id, 0, 0, 0);
+        if (st == S_PAUSE) { hv(C_RESUME, id, 0, 0, 0); st = S_RUN; }
+        if (st == S_RUN) hv(C_STOP, id, 0, 0, 0);
+        ++id;
+    }
+    refresh(t);
+    mark_win_dirty(w);
+    return 1;
+}
+// how many of the list run (or are paused)
+static int n_running(struct machines *t) {
+    int k, n;
+    n = 0; k = CTL + 1;
+    while (k < t->n) { if (up(t, k)) ++n; ++k; }
+    return n;
+}
+
+int machines_open() {
+    int i, k;
+    struct win *w;
+    w = win_first();
+    while (w) { if (w->used && w->kind == K_VMS) { win_raise(w->id); return w->id; } w = w->next; }
+    i = win_open(K_VMS, "Machines", 820, 600, sizeof(struct machines));
+    if (i < 0) return i;
+    w = win_get(i);
+    S(w)->ltop = 0 - 1; S(w)->form_row = 0 - 1; S(w)->focus = 0 - 1; S(w)->shown = 0 - 1;
+    // which look: as last chosen (/etc/machines.cfg), Proxmox's at first
+    k = uslurp("/etc/machines.cfg", buf, 60);
+    if (k > 0) { buf[k] = 0; line_get(buf, "view", buf + 100, 8); S(w)->view = same(buf + 100, "1"); }
+    view_marks(S(w)->view);
+    wk_menu(i, view_menu, 1);
+    if (!(__c4_info() & C4I_HV_BIT)) say(S(w), "No hypervisor here: GRUB's \"C4PC hypervisor\" entries boot one.");
+    else {
+        // the hypervisor's window is a device's: the desktop may read it
+        // only once it has asked (under the MMU)
+        if (__c4_info() & 0x80000) uioperm(UIOPERM_DEV);
+        refresh(S(w)); say(S(w), "Ready.");
+    }
+    S(w)->sel = S(w)->n > CTL + 1 ? CTL + 1 : 0;
+    mark_dirty();
+    return i;
+}
+
+// the Log's source for row K: 0 c4pc's, 1 the control's, id + 1 a guest's
+static int log_which(struct machines *t, int k) { return k == 0 ? 0 : k == CTL ? 1 : t->id[k] ? t->id[k] + 1 : 0 - 1; }
+static void log_fetch(struct machines *t) {
+    int w;
+    logbuf[0] = 0;
+    if ((w = log_which(t, t->sel)) < 0 || hv(C_LOG, (int)logbuf, LOGW + 1, w, 0) < 0) logbuf[0] = 0;
+}
+// /vm/NAME/start.log, its last 400 bytes from a line's start, into start_log
+static void why(char *name) {
+    int n, k;
+    char *p;
+    upathjoin(path, 128, "/vm", name);
+    upathjoin(path, 128, path, "start.log");
+    start_log[0] = 0;
+    if ((n = uslurp(path, logbuf, LOGW)) <= 0) return;
+    logbuf[n] = 0;
+    while (n > 0 && (logbuf[n - 1] == 10 || logbuf[n - 1] == 13 || logbuf[n - 1] == ' ')) logbuf[--n] = 0;
+    k = n > 400 ? n - 400 : 0;
+    if (k) { while (logbuf[k] && logbuf[k] != 10) ++k; if (logbuf[k]) ++k; }
+    p = logbuf + k;
+    k = 0;
+    while (*p && k < (int)sizeof start_log - 1) { start_log[k] = *p == 10 ? ' ' : *p; ++k; ++p; }
+    start_log[k] = 0;
+    logbuf[0] = 0;
+}
+// the last of the lines in S (newlines turned to spaces by why: its last sentence)
+static char *last_line(char *s) {
+    char *p, *q;
+    p = s; q = s;
+    while (*p) { if (p[0] == 'v' && p[1] == 'm' && p[2] == ':' && p > s) q = p; ++p; }
+    return q;
+}
+
+void machines_tick(struct win *w) {
+    struct machines *t;
+    int st[2], r, k;
+    t = S(w);
+    if (!(__c4_info() & C4I_HV_BIT)) return;
+    // shutting the machines down before C4IX: when none runs, C4IX's turn
+    if (t->power) {
+        refresh(t);
+        if (!n_running(t)) {
+            t->power = 0;
+            say(t, "Every machine has shut down.");
+            run_command(t->power_cmd);
+        }
+        mark_win_dirty(w);
+        return;
+    }
+    if (t->pid && (r = uwaitpid(t->pid, st, UWNOHANG)) != 0) {
+        ui_cpy(t->status, t->job);
+        t->pid = 0;
+        if (r > 0 && !st[0] && !st[1]) ui_cat(t->status, ": started");
+        else {
+            why(t->job);
+            ui_cat(t->status, ": did not start: ");
+            ui_ncpy(t->status + ui_len(t->status), last_line(start_log), 118 - ui_len(t->status));
+            ui_cpy(why_title, t->job); ui_cat(why_title, " did not start");
+            msgbox(w, why_title, start_log[0] ? start_log : "vm up said nothing (vm up NAME in a Terminal)", 0, A_NONE);
+        }
+    }
+    refresh(t);
+    if (!t->view && t->tab == T_LOG) log_fetch(t);
+    if (t->restart) {
+        k = CTL + 1;
+        while (k < t->n && t->id[k] != t->restart) ++k;
+        if (k >= t->n) t->restart = 0;
+        else if (t->state[k] != S_RUN) { t->restart = 0; start_one(t, k); }
+    }
+    grab(t);
+    mark_win_dirty(w);
+}
+
+// ---- drawing ----
+
+static void state_text(struct machines *t, int k, char *out) {
+    int s;
+    s = t->state[k];
+    if (k == 0) ui_cpy(out, "the PC");
+    else if (k == CTL) ui_cpy(out, "running (this C4IX)");
+    else if (s == S_RUN) ui_cpy(out, "running");
+    else if (s == S_PAUSE) ui_cpy(out, "paused");
+    else if (s == S_HALT) ui_cpy(out, "stopped");
+    else if (s == S_MADE) ui_cpy(out, "made, not started");
+    else ui_cpy(out, "stopped");
+    if (guest(t, k) && t->pid && same(t->job, mname(t, k))) ui_cpy(out, "starting...");
+}
+
+// a monitor: its screen green when it runs, amber paused
+static void icon(int x, int y, int st) {
+    d_rect(x, y + 1, 16, 11, C_BLACK);
+    d_rect(x + 2, y + 3, 12, 7, st == S_RUN ? 0x30c030 : st == S_PAUSE ? 0xe0a000 : 0x707070);
+    d_rect(x + 6, y + 12, 4, 2, C_SHADOW);
+    d_rect(x + 3, y + 14, 10, 1, C_SHADOW);
+}
+
+static void field(int x, int y, char *label, char *value) {
+    d_text(x, y, C_DARK, F_SANS, label);
+    d_text(x + 104, y, C_DARK, F_BOLD, value);
+}
+
+// a value as a graph shows it, in KIND's units: "850 K/s", "12.3 M/s", "45%", "1.2 MB/s"
+static void gfmt(int v, int kind, char *out) {
+    if (v < 0) { ui_cpy(out, "-"); return; }
+    if (kind == G_PCT) { ui_num(out, v); ui_cat(out, "%"); return; }
+    if (kind == G_BPS && v < 1024) { ui_num(out, v); ui_cat(out, " B/s"); return; }
+    if (kind == G_BPS) { kind = G_KBS; v = v / 1024; }
+    if (kind == G_KBS) {
+        if (v < 1024) { ui_num(out, v); ui_cat(out, " KB/s"); }
+        else if (v < 102400) { ui_num(out, v / 1024); ui_cat(out, "."); ui_num(out + ui_len(out), (v % 1024) * 10 / 1024); ui_cat(out, " MB/s"); }
+        else { ui_num(out, v / 1024); ui_cat(out, " MB/s"); }
+        return;
+    }
+    if (v < 1000) { ui_num(out, v); ui_cat(out, " K/s"); }
+    else if (v < 100000) { ui_num(out, v / 1000); ui_cat(out, "."); ui_num(out + ui_len(out), (v % 1000) / 100); ui_cat(out, " M/s"); }
+    else if (v < 1000000) { ui_num(out, v / 1000); ui_cat(out, " M/s"); }
+    else { ui_num(out, v / 1000000); ui_cat(out, "."); ui_num(out + ui_len(out), (v % 1000000) / 100000); ui_cat(out, " G/s"); }
+}
+// a size in KB: "512 KB", "12.3 MB", "1.2 GB"
+static void kbfmt(long long v, char *out) {
+    if (v < 0) { ui_cpy(out, "-"); return; }
+    if (v < 1024) { ui_num(out, (int)v); ui_cat(out, " KB"); }
+    else if (v < 1024 * 1024) { ui_num(out, (int)(v / 1024)); ui_cat(out, "."); ui_num(out + ui_len(out), (int)((v % 1024) * 10 / 1024)); ui_cat(out, " MB"); }
+    else { ui_num(out, (int)(v / (1024 * 1024))); ui_cat(out, "."); ui_num(out + ui_len(out), (int)((v % (1024 * 1024)) * 10 / (1024 * 1024))); ui_cat(out, " GB"); }
+}
+// a scale: V rounded up to 1, 2 or 5 times a power of ten
+static int nice_top(int v) {
+    int m;
+    m = 1;
+    while (m < 100000000) {
+        if (v <= m) return m;
+        if (v <= m * 2) return m * 2;
+        if (v <= m * 5) return m * 5;
+        m = m * 10;
+    }
+    return v;
+}
+// A graph of the last N values of H (the last minute), in COL, on black:
+// MAX its top (0: the minute's largest, rounded up), which is written in
+// its top left, and the value now in its top right -- an auto-scaled graph
+// without them could not be read (the user)
+static void graphc(int *h, int n, int x, int y, int w, int ht, int max, int kind, int col) {
+    int k, px, py, qx, qy;
+    char s[32];
+    d_rect(x, y, w, ht, C_BLACK);
+    k = 1; while (k < 4) { d_rect(x, y + (ht * k) / 4, w, 1, C_GRID); ++k; }
+    if (!max) { max = 1; k = 0; while (k < n) { if (h[k] > max) max = h[k]; ++k; } max = nice_top(max); }
+    k = 1;
+    while (k < n) {
+        px = x + w - 1 - (n - k) * (w - 2) / (HIST - 1);
+        qx = x + w - 1 - (n - 1 - k) * (w - 2) / (HIST - 1);
+        py = y + ht - 2 - (int)(((long long)(h[k - 1] > max ? max : h[k - 1]) * (ht - 4)) / max);
+        qy = y + ht - 2 - (int)(((long long)(h[k] > max ? max : h[k]) * (ht - 4)) / max);
+        d_line(px, py, qx, qy, col);
+        ++k;
+    }
+    if (ht >= 26) {
+        gfmt(max, kind, s); d_text(x + 4, y + 2, C_LBL, F_SANS, s);
+        gfmt(n ? h[n - 1] : 0 - 1, kind, s); d_text(x + w - 6 - ui_len(s) * 6, y + 2, col, F_BOLD, s);
+    }
+}
+static void graph(int *h, int n, int x, int y, int w, int ht, int max, int kind) { graphc(h, n, x, y, w, ht, max, kind, C_GREEN); }
+// a bar: LABEL, then its value of TOTAL (KB) and the share, and the bar under, in COL
+static void bar(int x, int y, int w, char *label, long long v, long long total, int col) {
+    char s[64], t2[24];
+    int fill;
+    d_text(x, y, C_DARK, F_SANS, label);
+    if (v < 0 || total <= 0) ui_cpy(s, "-");
+    else {
+        kbfmt(v, s); ui_cat(s, " of "); kbfmt(total, t2); ui_cat(s, t2);
+        ui_cat(s, ", "); ui_num(s + ui_len(s), (int)(v * 100 / total)); ui_cat(s, "%");
+    }
+    d_text(x + w - ui_len(s) * 6 - 4, y, C_DARK, F_BOLD, s);
+    d_rect(x, y + 16, w, 8, C_BLACK);
+    if (v > 0 && total > 0) { fill = (int)(v * (w - 2) / total); if (fill > w - 2) fill = w - 2; d_rect(x + 1, y + 17, fill, 6, col); }
+}
+
+// the screen box: as large as fits W x H at 4:3 (its size kept for grab)
+static void screen_box(struct machines *t, int x, int y, int w, int h) {
+    int s, k, sw, sh;
+    sw = w; if (sw > SW_MAX) sw = SW_MAX;
+    sh = sw * 3 / 4;
+    if (sh > h) { sh = h; sw = sh * 4 / 3; }
+    sh = sh / STRIP * STRIP; if (sh > SH_MAX) sh = SH_MAX;
+    sw = sh * 4 / 3;
+    if (sw != t->sw || sh != t->sh) { t->sw = sw; t->sh = sh; t->shown = 0 - 1; }
+    x = x + (w - sw) / 2;
+    d_rect(x, y, sw, sh, C_BLACK);
+    if (t->shown == t->sel && t->sel >= CTL && (t->sel == CTL || up(t, t->sel))) {
+        s = 0; k = 0;
+        while (s < sh) { d_image(IMG_ID + k, x, y + s); s = s + STRIP; ++k; }
+    } else d_text(x + sw / 2 - 33, y + sh / 2 - 6, 0xa0a0a0, F_SANS, t->sel >= CTL && (t->sel == CTL || up(t, t->sel)) ? "..." : "Not running");
+}
+
+static void rate_text(struct machines *t, int k, char *out) {
+    if (k > CTL && t->state[k] != S_RUN) ui_cpy(out, "-");
+    else if (t->rate[k] >= 1000) { ui_num_commas(out, t->rate[k] / 1000); ui_cat(out, " M instructions/s"); }
+    else { ui_num(out, t->rate[k]); ui_cat(out, " K instructions/s (idle)"); }
+}
+
+static void draw_host_summary(struct machines *t, int x, int y, int w, int h) {
+    int k, g, mbs;
+    char *p;
+    ui_group(x, y, w, 196, "c4pc, the PC");
+    line_get(host_buf, "processor", buf, 80); field(x + 12, y + 22, "Processor", buf[0] ? buf : "-");
+    line_get(host_buf, "processors", buf, 80); field(x + 12, y + 42, "Processors", buf[0] ? buf : "1");
+    line_get(host_buf, "memory", buf, 40); field(x + 12, y + 62, "Memory", buf[0] ? buf : "-");
+    // the disks' MB, added
+    mbs = 0; p = host_buf;
+    while (*p) { if (!memcmp(p, "disk ", 5)) mbs = mbs + (int)num_of(p + 5); while (*p && *p != 10) ++p; if (*p) ++p; }
+    ui_num_commas(buf, mbs); ui_cat(buf, " MB on the disks"); field(x + 12, y + 82, "Storage", buf);
+    ui_num(buf, t->n - CTL - 1); field(x + 12, y + 102, "Machines", buf);
+    k = CTL + 1; g = 0; while (k < t->n) { if (t->state[k] == S_RUN) ++g; ++k; }
+    ui_num(buf, g); field(x + 12, y + 122, "Running", buf);
+    d_text(x + 12, y + 150, C_DARK, F_SANS, t->view ? "New VM makes a machine; the control C4IX is this one." : "Create VM makes a machine; the control C4IX is this one.");
+    d_text(x + 12, y + 168, C_DARK, F_SANS, "Hardware: what c4pc found. Load: its time busy. Log: what it said.");
+    if (h > 290) {
+        ui_group(x, y + 206, w, h - 206, "CPU 0: its time busy, %, the last minute");
+        graph(t->chist, t->nchist[0], x + 8, y + 224, w - 16, h - 232, 100, G_PCT);
+    }
+}
+
+static void draw_summary(struct machines *t, int x, int y, int w, int h) {
+    int k, cx, sy, gw;
+    k = t->sel;
+    if (k == 0) { draw_host_summary(t, x, y, w, h); return; }
+    // the status, compact, two columns; the CPU beside it; the screen under
+    gw = w / 3;
+    ui_group(x, y, w - gw - 8, 112, "Status");
+    state_text(t, k, buf); field(x + 10, y + 20, "State", buf);
+    buf[0] = 0; if (k == CTL) ui_cpy(buf, "0"); else if (t->id[k]) ui_num(buf, t->id[k]); else ui_cpy(buf, "-");
+    field(x + 10, y + 40, "ID", buf);
+    ui_num(buf, t->mb[k]); ui_cat(buf, " MB"); field(x + 10, y + 60, "Memory", buf);
+    ui_num(buf, t->ncpu[k]); field(x + 10, y + 80, "CPUs", buf);
+    cx = x + (w - gw - 8) / 2;
+    if (k == CTL) {
+        field(cx, y + 20, "System", "C4IX (the control)");
+        field(cx, y + 40, "Its disks", "the PC's");
+        field(cx, y + 60, "Settings", "its GRUB entry's");
+    } else if (t->cfg[k] && cfg_read(mname(t, k)) >= 0) {
+        line_get(cfg, "system", buf, 30); field(cx, y + 20, "System", buf[0] ? buf : "-");
+        line_get(cfg, "disk", buf, 60); field(cx, y + 40, "Hard disk", buf[0] ? ui_base(buf) : "none");
+        line_get(cfg, "cdrom", buf, 60); field(cx, y + 60, "CD/DVD", !buf[0] ? "none" : same(buf, "pc") ? "the PC's drive" : ui_base(buf));
+        line_get(cfg, "autostart", buf, 8); field(cx, y + 80, "Start at boot", same(buf, "yes") ? "yes" : "no");
+    } else d_text(cx, y + 20, C_DARK, F_SANS, "made by vm new: no vm.cfg");
+    ui_group(x + w - gw, y, gw, 112, "CPU, a second");
+    rate_text(t, k, buf); d_text(x + w - gw + 8, y + 18, C_DARK, F_SANS, buf);
+    graph(t->hist + k * HIST, t->nhist[k], x + w - gw + 8, y + 34, gw - 16, 70, 0, G_KIPS);
+    sy = y + 120;
+    ui_group(x, sy, w, h - (sy - y), "Screen");
+    screen_box(t, x + 8, sy + 18, w - 16, h - (sy - y) - 26);
+}
+
+static void draw_console(struct machines *t, int x, int y, int w, int h) {
+    if (t->sel == 0) { d_text(x + 8, y + 8, C_DARK, F_SANS, "c4pc has no screen of its own here: choose a machine."); return; }
+    screen_box(t, x, y + 4, w, h - 70);
+    if (t->sel == CTL) { d_text(x + (w - 300) / 2, y + h - 52, C_DARK, F_SANS, "The control C4IX's screen: the one you are at."); return; }
+    ui_button(x + (w - 220) / 2, y + h - 58, 220, 26, "Attach: its screen, keys, mouse", 0, 1);
+    d_text(x + (w - 280) / 2, y + h - 24, C_DARK, F_SANS, "Ctrl+Alt+Home brings this desktop back.");
+}
+
+// what c4pc found of the PC: its HOST lines, a row each
+static void draw_host_hw(struct machines *t, int x, int y, int w) {
+    char *p, key[24];
+    int r, k;
+    d_rect(x, y, w, 330, C_WHITE); d_bevel(x, y, w, 330, B_SUNKEN);
+    d_text(x + 8, y + 4, C_DARK, F_BOLD, "Hardware");
+    d_text(x + 150, y + 4, C_DARK, F_BOLD, "What c4pc found");
+    p = host_buf; r = 0;
+    while (*p && r < 14) {
+        k = 0; while (*p && *p != ' ' && *p != 10 && k < 23) { key[k] = *p; ++k; ++p; }
+        key[k] = 0;
+        while (*p == ' ') ++p;
+        k = 0; while (*p && *p != 10 && k < 120) { buf[k] = *p; ++k; ++p; }
+        buf[k] = 0;
+        if (*p) ++p;
+        if (same(key, "uptime") || same(key, "idle")) continue;
+        d_text(x + 8, y + 24 + r * ROW_H, C_DARK, F_SANS, key);
+        d_text(x + 150, y + 24 + r * ROW_H, C_DARK, F_SANS, buf);
+        ++r;
+    }
+    if (!r) d_text(x + 8, y + 24, C_DARK, F_SANS, "(this c4pc says nothing of its hardware: an older one)");
+}
+static void draw_ctl_hw(struct machines *t, int x, int y, int w) {
+    int n;
+    d_rect(x, y, w, 150, C_WHITE); d_bevel(x, y, w, 150, B_SUNKEN);
+    ui_num(buf, t->mb[CTL]); ui_cat(buf, " MB"); field(x + 8, y + 8, "Memory", buf);
+    ui_num(buf, t->ncpu[CTL]); field(x + 8, y + 30, "CPUs", buf);
+    field(x + 8, y + 52, "MMU", (__c4_info() & 0x80000) ? "yes" : "no");
+    n = uslurp("/proc/disks", buf, 190); if (n < 0) n = 0; buf[n] = 0;
+    { char *p; p = buf; while (*p) { if (*p == 10) *p = ' '; ++p; } }
+    field(x + 8, y + 74, "Disks", buf[0] ? buf : "none");
+    d_text(x + 8, y + 110, C_DARK, F_SANS, "The control C4IX's settings are its GRUB entry's: shown, not changed here.");
+}
+
+// the form's rows of tab TAB, at X, Y
+static void draw_form(struct machines *t, int x, int y, int w, int focused) {
+    int f, first, last, r, fy, fw;
+    tab_fields(t->tab, &first, &last);
+    f = first; r = 0;
+    while (f <= last) {
+        fy = y + 8 + r * FROW;
+        d_text(x + 8, fy + 5, C_DARK, F_SANS, f_label[f]);
+        fw = w - FLX - 16;
+        if (is_path_field(f)) fw = fw - 90;
+        if (is_drop_field(f)) ui_drop(x + FLX, fy, 220, drop_for(t, f));
+        else if (f == F_AUTO) ui_check(x + FLX, fy + 4, "start it when the hypervisor starts", t->fauto);
+        else {
+            ui_field(x + FLX, fy, fw, fv(t, f), t->fcaret[f], focused && t->focus == f);
+            if (!field_ok(t, f)) ui_field_bad(x + FLX, fy, fw);
+        }
+        if (is_path_field(f)) ui_button(x + FLX + fw + 8, fy, 82, 22, "Browse...", 0, 0);
+        ++f; ++r;
+    }
+    fy = y + 8 + r * FROW + 8;
+    ui_button(x + FLX, fy, 90, 26, "Apply", 0, 1);
+    ui_button(x + FLX + 100, fy, 90, 26, "Revert", 0, 0);
+    d_text(x + 8, fy + 36, C_DARK, F_SANS, t->tab == 2 ? "The machine has these at its next start. CD: an ISO file, pc (the PC's drive) or none."
+                                                     : "Boots from its disk: once install, in it, has put C4IX on its hd0.");
+}
+static void draw_form_lists(struct machines *t, int x, int y) {
+    int f, first, last, r;
+    tab_fields(t->tab, &first, &last);
+    f = first; r = 0;
+    while (f <= last) { if (is_drop_field(f)) ui_drop_list(x + FLX, y + 8 + r * FROW, 220, drop_for(t, f)); ++f; ++r; }
+}
+static void draw_cfgtab(struct machines *t, int x, int y, int w, int focused) {
+    if (t->sel == 0) {
+        if (t->tab == 2) draw_host_hw(t, x, y, w);
+        else d_text(x + 8, y + 8, C_DARK, F_SANS, "c4pc's options are its GRUB entry's (the hypervisor's: --hv).");
+        return;
+    }
+    if (t->sel == CTL) { draw_ctl_hw(t, x, y, w); return; }
+    if (!t->cfg[t->sel]) { d_text(x + 8, y + 8, C_DARK, F_SANS, "This machine has no vm.cfg (vm new made it)."); return; }
+    if (t->form_row != t->sel) form_load(t, t->sel);
+    draw_form(t, x, y, w, focused);
+}
+
+// Load: each CPU's instructions a second (c4pc: CPU 0's time busy, %)
+// the PC's processors (HOST: "processors N (the firmware's tables), c4pc on M"): N,
+// and in *USED how many c4pc runs on
+static int host_cpus(int *used) {
+    char *p;
+    int n;
+    line_get(host_buf, "processors", buf, 80);
+    n = (int)num_of(buf);
+    p = buf; *used = 1;
+    while (*p) { if (!memcmp(p, " on ", 4)) *used = (int)num_of(p + 4); ++p; }
+    if (*used < 1) *used = 1;
+    if (n < *used) n = *used;
+    return n;
+}
+// processor C's machines: their CPUs' instructions a second, added up
+// (each machine's history ends now), and their names onto buf
+static int psum[HIST];
+static void proc_graph(struct machines *t, int c, int gx, int gy, int gw, int gh) {
+    int j, i, q, n, at, named;
+    n = 0; i = 0; named = 0;
+    while (i < HIST) { psum[i] = 0; ++i; }
+    j = CTL + 1;
+    while (j < t->n) {
+        if (t->state[j] == S_RUN && t->proc[j] == c) {
+            ui_cat(buf, named ? ", " : " ");
+            ui_cat(buf, mname(t, j));
+            ++named;
+            if (t->nchist[j] > n) n = t->nchist[j];
+            q = 0;
+            while (q < t->ncpu[j] && q < MAXC) {
+                i = 0;
+                while (i < t->nchist[j]) {
+                    at = HIST - t->nchist[j] + i;
+                    psum[at] = psum[at] + t->chist[(j * MAXC + q) * HIST + i];
+                    ++i;
+                }
+                ++q;
+            }
+        }
+        ++j;
+    }
+    // its machines' instructions a second now, and its time busy
+    if (n) { ui_cat(buf, " -- "); gfmt(psum[HIST - 1], G_KIPS, buf + ui_len(buf)); }
+    if (c < t->npp && t->ppct[c] >= 0) { ui_cat(buf, ", "); ui_num(buf + ui_len(buf), t->ppct[c]); ui_cat(buf, "% busy"); }
+    d_text(gx, gy - 16, C_DARK, F_SANS, buf);
+    if (n) graph(psum + HIST - n, n, gx, gy, gw, gh, 0, G_KIPS);
+    else {
+        d_rect(gx, gy, gw, gh, C_BLACK);
+        d_text(gx + 8, gy + 8, 0xa0a0a0, F_SANS, "no machine on it now");
+    }
+}
+// CPU C of row K's busy share now, ", 45% busy", onto buf ("" if not known)
+static void pct_text(struct machines *t, int k, int c) {
+    int p;
+    p = k == 0 ? (c < t->npp ? t->ppct[c] : c == 0 && t->nchist[0] ? t->chist[t->nchist[0] - 1] : 0 - 1) : t->pct[k * MAXC + c];
+    if (p < 0) { ui_cat(buf, ", busy: -"); return; }
+    ui_cat(buf, ", "); ui_num(buf + ui_len(buf), p); ui_cat(buf, "% busy");
+}
+static void draw_load_cpu(struct machines *t, int x, int y, int w, int h) {
+    int k, c, n, cols, rows, gw, gh, gx, gy, used;
+    k = t->sel;
+    n = k == 0 ? host_cpus(&used) : t->ncpu[k];
+    if (n < 1) n = 1;
+    if (n > MAXC) n = MAXC;
+    if (k > CTL && t->state[k] != S_RUN) { d_text(x + 8, y + 8, C_DARK, F_SANS, "It is not running."); return; }
+    cols = n > 1 ? 2 : 1; rows = (n + cols - 1) / cols;
+    gw = (w - (cols - 1) * 10) / cols; gh = (h - 8) / rows - 20;
+    if (gh > 200) gh = 200;
+    c = 0;
+    while (c < n) {
+        gx = x + (c % cols) * (gw + 10); gy = y + (c / cols) * (gh + 20);
+        if (k == 0) {
+            // the PC's processor C: CPU 0's time busy; one c4pc runs the
+            // control C4IX's CPU C on, its instructions; one unused, said
+            ui_cpy(buf, "Processor "); ui_num(buf + 10, c);
+            if (c > 0 && c >= t->ncpu[CTL] && c < used) {
+                // one of the machines' (hv.c's pool): theirs, added up
+                ui_cat(buf, ": machines, instructions a second:");
+                proc_graph(t, c, gx, gy + 16, gw, gh);
+                ++c;
+                continue;
+            }
+            if (c == 0) { ui_cat(buf, ": its time busy"); pct_text(t, 0, 0); }
+            else if (c < used) {
+                ui_cat(buf, ": the control's CPU "); ui_num(buf + ui_len(buf), c); ui_cat(buf, ", ");
+                gfmt(t->nchist[CTL] ? t->chist[(CTL * MAXC + c) * HIST + t->nchist[CTL] - 1] : 0 - 1, G_KIPS, buf + ui_len(buf));
+                pct_text(t, CTL, c);
+            } else ui_cat(buf, ": not used by c4pc");
+            d_text(gx, gy, C_DARK, F_SANS, buf);
+            if (c == 0) graph(t->chist, t->nchist[0], gx, gy + 16, gw, gh, 100, G_PCT);
+            else if (c < used) graph(t->chist + (CTL * MAXC + c) * HIST, t->nchist[CTL], gx, gy + 16, gw, gh, 0, G_KIPS);
+            else {
+                d_rect(gx, gy + 16, gw, gh, C_BLACK);
+                d_text(gx + 8, gy + 24, 0xa0a0a0, F_SANS, "idle: GRUB's desktop entries (--cpus all) run C4IX on it");
+            }
+        } else {
+            ui_cpy(buf, "CPU "); ui_num(buf + 4, c); ui_cat(buf, ": ");
+            gfmt(t->nchist[k] ? t->chist[(k * MAXC + c) * HIST + t->nchist[k] - 1] : 0 - 1, G_KIPS, buf + ui_len(buf));
+            ui_cat(buf, " instructions");
+            pct_text(t, k, c);
+            d_text(gx, gy, C_DARK, F_SANS, buf);
+            graph(t->chist + (k * MAXC + c) * HIST, t->nchist[k], gx, gy + 16, gw, gh, 0, G_KIPS);
+        }
+        ++c;
+    }
+    if (k == 0 && used > t->ncpu[CTL]) {
+        ui_cpy(buf, "Machines: processors "); ui_num(buf + 21, t->ncpu[CTL]);
+        ui_cat(buf, " and up, a machine on the one with fewest; the control C4IX: those below");
+        d_text(x, y + h - 14, C_DARK, F_SANS, buf);
+    } else if (k == 0) d_text(x, y + h - 14, C_DARK, F_SANS, "c4pc's CPU 0 runs the control C4IX's CPU 0 and the machines in turn");
+}
+
+// Disk: c4pc's own disks, or the machine's: each one's reads and writes a
+// second, the last minute, as btop's disks box has them, and its share of
+// all of c4pc's disk access now (IO%)
+static char *host_disk_name(int b, char *out) {
+    char *p;
+    int n, k;
+    p = host_buf; n = 0; out[0] = 0;
+    while (*p) {
+        if (!memcmp(p, "disk ", 5)) {
+            if (n == b) { p = p + 5; k = 0; while (*p && *p != 10 && k < 60) { out[k] = *p; ++k; ++p; } out[k] = 0; return out; }
+            ++n;
+        }
+        while (*p && *p != 10) ++p;
+        if (*p) ++p;
+    }
+    ui_cpy(out, "disk "); ui_num(out + 5, b);
+    return out;
+}
+static void disk_block(struct machines *t, int x, int y, int w, char *name, long long size, int *hr, int *hw, int n, long long rd, long long wr) {
+    char s[80], s2[24];
+    int r, wv, iop, all;
+    d_text(x, y, C_DARK, F_BOLD, name);
+    r = n ? hr[n - 1] : 0; wv = n ? hw[n - 1] : 0;
+    all = t->nioh ? t->iohr[t->nioh - 1] + t->iohw[t->nioh - 1] : 0;
+    iop = all > 0 ? (r + wv) * 100 / all : 0 - 1;
+    s[0] = 0;
+    if (size > 0) { kbfmt(size / 1024, s); ui_cat(s, "   "); }
+    ui_cat(s, "IO% "); if (iop < 0) ui_cat(s, "-"); else ui_num(s + ui_len(s), iop > 100 ? 100 : iop);
+    d_text(x + w - ui_len(s) * 6 - 4, y, C_DARK, F_SANS, s);
+    ui_cpy(s, "R  "); kbfmt(rd / 1024, s2); ui_cat(s, s2); ui_cat(s, " in all");
+    d_text(x, y + 18, C_RD, F_SANS, "R");
+    graphc(hr, n, x + 16, y + 16, w - 16, 26, 0, G_KBS, C_RD);
+    ui_cpy(s, "read "); kbfmt(rd / 1024, s2); ui_cat(s, s2); ui_cat(s, ", written "); kbfmt(wr / 1024, s2); ui_cat(s, s2);
+    d_text(x, y + 48, C_WR, F_SANS, "W");
+    graphc(hw, n, x + 16, y + 46, w - 16, 26, 0, G_KBS, C_WR);
+    d_text(x + 16, y + 76, C_LBL, F_SANS, s);
+}
+static void draw_load_disk(struct machines *t, int x, int y, int w, int h) {
+    int k, b, gw, at, yy;
+    char nm[64];
+    k = t->sel;
+    if (k == 0) {
+        if (!t->has_io && !t->npd) {
+            d_text(x + 8, y + 8, C_DARK, F_SANS, "This c4pc does not count its disks' reads and writes (HOST io, diskio): an older one.");
+            return;
+        }
+        gw = (w - 10) / 2;
+        d_text(x, y, C_DARK, F_BOLD, "All of c4pc's disk access, the last minute");
+        d_text(x, y + 20, C_RD, F_SANS, "Read"); d_text(x + gw + 10, y + 20, C_WR, F_SANS, "Written");
+        graphc(t->iohr, t->nioh, x, y + 36, gw, 90, 0, G_KBS, C_RD);
+        graphc(t->iohw, t->nioh, x + gw + 10, y + 36, gw, 90, 0, G_KBS, C_WR);
+        ui_cpy(buf, "In all: read "); kbfmt(t->io_rd / 1024, buf + ui_len(buf)); ui_cat(buf, ", written "); kbfmt(t->io_wr / 1024, buf + ui_len(buf));
+        d_text(x, y + 132, C_DARK, F_SANS, buf);
+        yy = y + 158; b = 0;
+        while (b < t->npd && yy + 92 < y + h) {
+            disk_block(t, x, yy, w, host_disk_name(b, nm), 0, t->pdhr + b * HIST, t->pdhw + b * HIST, t->nioh, t->pdrd[b], t->pdwr[b]);
+            yy = yy + 98; ++b;
+        }
+        return;
+    }
+    if (k > CTL && t->state[k] != S_RUN && t->state[k] != S_PAUSE) { d_text(x + 8, y + 8, C_DARK, F_SANS, "It is not running."); return; }
+    if (!t->nb[k]) {
+        d_text(x + 8, y + 8, C_DARK, F_SANS, "c4pc does not say what this machine's disks read and write (an older c4pc), or it has none.");
+        return;
+    }
+    yy = y; b = 0;
+    while (b < t->nb[k] && yy + 92 < y + h) {
+        at = k * MAXB + b;
+        // c4pc names them hd<k> and swap (it sees extents, not files): hd0
+        // and swap are vm.cfg's disk and swap lines' images
+        ui_ncpy(nm, t->bname + at * BNAME, 20);
+        if (k > CTL && t->cfg[k] && (same(nm, "hd0") || same(nm, "swap")) && cfg_read(mname(t, k)) >= 0
+            && line_get(cfg, same(nm, "hd0") ? "disk" : "swap", buf, 60) && buf[0]) {
+            ui_cat(nm, ": "); ui_ncpy(nm + ui_len(nm), ui_base(buf), 40);
+        }
+        disk_block(t, x, yy, w, nm, t->bsize[at],t->bhr + at * HIST, t->bhw + at * HIST, t->nbh[k], t->brd[at], t->bwr[at]);
+        yy = yy + 98; ++b;
+    }
+}
+
+// Memory: used, free, cached, swap (the control's from its own
+// /proc/meminfo; a guest's heap and swap from INFO; c4pc: the PC's, and
+// what each machine was given)
+static void draw_load_mem(struct machines *t, int x, int y, int w, int h) {
+    int k, j, yy;
+    long long total, given;
+    k = t->sel;
+    if (k == 0) {
+        line_get(host_buf, "memory", buf, 80);
+        total = num_of(buf) * 1024;
+        given = 0; j = CTL; while (j < t->n) { if (j == CTL || up(t, j)) given = given + (long long)t->mb[j] * 1024; ++j; }
+        d_text(x, y, C_DARK, F_BOLD, "The PC's memory");
+        bar(x, y + 22, w, "Given to the machines (the control C4IX's and those running)", given, total, 0xd0a040);
+        yy = y + 60;
+        j = CTL;
+        while (j < t->n && yy + 30 < y + h) {
+            if (j == CTL || up(t, j)) {
+                ui_cpy(buf, j == CTL ? "control (this C4IX)" : mname(t, j)); ui_cat(buf, ": its heap in use");
+                bar(x, yy, w, buf, t->hused[j], t->heap[j] > 0 ? t->heap[j] : (long long)t->mb[j] * 1024, 0x40a0d0);
+                yy = yy + 34;
+            }
+            ++j;
+        }
+        return;
+    }
+    if (k > CTL && !up(t, k)) { d_text(x + 8, y + 8, C_DARK, F_SANS, "It is not running."); return; }
+    total = t->heap[k] > 0 ? t->heap[k] : (long long)t->mb[k] * 1024;
+    ui_cpy(buf, "Total: "); kbfmt(total, buf + ui_len(buf)); ui_cat(buf, " (its heap: what its programs and files have)");
+    d_text(x, y, C_DARK, F_BOLD, buf);
+    bar(x, y + 24, w, "Used", t->hused[k], total, 0xd06060);
+    bar(x, y + 60, w, "Free", t->hused[k] >= 0 ? total - t->hused[k] : 0 - 1, total, 0x60c060);
+    bar(x, y + 96, w, k == CTL ? "Cached (files kept from the host)" : "Cached (inside it: not seen from here)", k == CTL ? t->m_cached : 0 - 1, total, 0x40a0d0);
+    bar(x, y + 132, w, "Swap used", t->sused[k] >= 0 ? (long long)t->sused[k] * 4 : 0 - 1, t->sslots[k] > 0 ? (long long)t->sslots[k] * 4 : 0, 0xd0a040);
+    if (t->hused[k] < 0) d_text(x, y + 172, C_LBL, F_SANS, "c4pc does not say this machine's heap and swap (INFO heap, swap): an older c4pc.");
+}
+
+// a count, as "1234", "12k" or "4M"
+static void cntfmt(long long v, char *out) {
+    if (v < 10000) { ui_num(out, (int)v); return; }
+    if (v < 10000000) { ui_num(out, (int)(v / 1000)); ui_cat(out, "k"); return; }
+    ui_num(out, (int)(v / 1000000)); ui_cat(out, "M");
+}
+// row J's card, as a block at X, Y, W wide (64 high): its name and address,
+// frames and drops, and bytes a second received and sent, the last minute
+static void net_block(struct machines *t, int j, int x, int y, int w) {
+    char s[96], n2[16];
+    int gw;
+    gw = (w - 150 - 10) / 2;
+    d_text(x, y + 10, C_DARK, F_BOLD, j == CTL ? "control" : mname(t, j));
+    if (!t->hasnet[j]) { d_text(x, y + 26, C_LBL, F_SANS, up(t, j) || j == CTL ? "no network card" : "not running"); return; }
+    d_text(x, y + 26, C_LBL, F_SANS, t->nip[j * 16] ? t->nip + j * 16 : "-");
+    ui_cpy(s, "in "); cntfmt(t->nrxf[j], n2); ui_cat(s, n2); ui_cat(s, ", out "); cntfmt(t->ntxf[j], n2); ui_cat(s, n2);
+    d_text(x, y + 40, C_LBL, F_SANS, s);
+    if (t->ndrop[j]) { ui_cpy(s, "dropped "); cntfmt(t->ndrop[j], n2); ui_cat(s, n2); d_text(x, y + 54, C_WR, F_SANS, s); }
+    d_text(x + 150, y - 2, C_RD, F_SANS, "received"); graphc(t->nhr + j * HIST, t->nnh[j], x + 150, y + 12, gw, 40, 0, G_BPS, C_RD);
+    d_text(x + 160 + gw, y - 2, C_WR, F_SANS, "sent"); graphc(t->nht + j * HIST, t->nnh[j], x + 160 + gw, y + 12, gw, 40, 0, G_BPS, C_WR);
+}
+// Network: each machine's card (c4pc: all of them); a machine's own alone
+static void draw_load_net(struct machines *t, int x, int y, int w, int h) {
+    int j, yy, any;
+    d_text(x, y, C_DARK, F_BOLD, "Network");
+    j = CTL; any = 0; while (j < t->n) { if (t->hasnet[j]) any = 1; ++j; }
+    if (!any) { d_text(x, y + 18, C_LBL, F_SANS, "c4pc does not say what the machines' network cards send (INFO's net): an older c4pc, or none has one."); return; }
+    if (t->sel > 0) {
+        d_text(x, y + 18, C_LBL, F_SANS, "Its card on the machines' switch: frames in and out, and bytes a second each way.");
+        net_block(t, t->sel, x, y + 50, w);
+        return;
+    }
+    d_text(x, y + 18, C_LBL, F_SANS, "The machines' switch: each machine's card, frames in and out, and bytes a second each way.");
+    yy = y + 50; j = CTL;
+    while (j < t->n && yy + 64 < y + h) {
+        if (j == CTL || t->id[j] || t->cfg[j]) { net_block(t, j, x, yy, w); yy = yy + 72; }
+        ++j;
+    }
+}
+
+// Load: its own tabs
+static void draw_load(struct machines *t, int x, int y, int w, int h) {
+    ltabs[0] = "CPU"; ltabs[1] = "Disk"; ltabs[2] = "Memory"; ltabs[3] = "Network";
+    ui_tabs(x, y, ltabs, N_LTABS, t->ltab);
+    d_rect(x, y + 22, w, 1, C_SHADOW);
+    y = y + 30; h = h - 30;
+    if (t->ltab == L_CPU) draw_load_cpu(t, x, y, w, h);
+    else if (t->ltab == L_DISK) draw_load_disk(t, x, y, w, h);
+    else if (t->ltab == L_MEM) draw_load_mem(t, x, y, w, h);
+    else draw_load_net(t, x, y, w, h);
+}
+
+// Log: its source's lines (c4pc's, the control's, a guest's), scrolled
+static void draw_log(struct machines *t, int x, int y, int w, int h) {
+    int n, k, rows, cols, top, c, i2;
+    char *p, line[160];
+    d_rect(x, y, w - 16, h, C_BLACK);
+    if (!logbuf[0]) log_fetch(t);
+    rows = (h - 8) / LROW; cols = (w - 24) / 7;
+    if (cols > 159) cols = 159;
+    if (cols < 20) cols = 20;
+    // a row each line, or as many as a long one takes: wrapped, not cut off
+    n = 0; p = logbuf;
+    while (*p) {
+        c = 0; while (p[c] && p[c] != 10) ++c;
+        k = 0;
+        while (k < c || (!c && !k)) {
+            if (n == LOG_MAX) { i2 = 0; while (i2 < LOG_MAX - 1) { log_at[i2] = log_at[i2 + 1]; log_len[i2] = log_len[i2 + 1]; ++i2; } --n; }
+            log_at[n] = p - logbuf + k; log_len[n] = c - k > cols ? cols : c - k; ++n;
+            k = k + cols;
+            if (!c) break;
+        }
+        p = p + c;
+        if (*p) ++p;
+    }
+    t->lrows = rows; t->ln = n;
+    top = t->ltop < 0 || t->ltop > n - rows ? (n > rows ? n - rows : 0) : t->ltop;
+    if (!n) d_text(x + 6, y + 6, 0xa0a0a0, F_SANS, guest(t, t->sel) && !t->id[t->sel] ? "Not made yet: its log is its console's, once it runs." : "Nothing yet.");
+    k = top;
+    while (k < n && k < top + rows) {
+        p = logbuf + log_at[k]; c = 0;
+        while (c < log_len[k]) { line[c] = p[c]; ++c; }
+        line[c] = 0;
+        d_text(x + 4, y + 4 + (k - top) * LROW, 0xd0d0d0, F_MONO, line);
+        ++k;
+    }
+    ui_scrollbar(x + w - 16, y, h, n, rows, top);
+}
+
+// Create VM's form, over the page
+static void draw_create(struct machines *t, int x, int y, int w, int focused) {
+    int f, fy, fw, r;
+    d_text(x + 8, y + 4, C_DARK, F_BOLD, "Create VM");
+    f = 0; r = 0;
+    while (f < N_CF) {
+        if (f == CF_ISO && t->csys.sel != 4) { ++f; continue; }
+        fy = y + 28 + r * FROW;
+        d_text(x + 8, fy + 5, C_DARK, F_SANS, c_label[f]);
+        fw = w - 230 - 16 - (f == CF_ISO ? 90 : 0);
+        if (f == CF_SYS) ui_drop(x + 230, fy, 280, &t->csys);
+        else if (f == CF_CPUS) ui_drop(x + 230, fy, 120, &t->ccpus);
+        else if (f == CF_AUTO) ui_check(x + 230, fy + 4, "start it when the hypervisor starts", t->cauto);
+        else {
+            if (f != CF_NAME && f != CF_ISO) fw = 120;
+            ui_field(x + 230, fy, fw, cv(t, f), t->ccaret[f], focused && t->cfocus == f);
+            if (!cfield_ok(t, f) && (f != CF_NAME || cv(t, f)[0])) ui_field_bad(x + 230, fy, fw);
+        }
+        if (f == CF_ISO) ui_button(x + 230 + fw + 8, fy, 82, 22, "Browse...", 0, 0);
+        ++f; ++r;
+    }
+    fy = y + 28 + r * FROW + 10;
+    ui_button(x + 230, fy, 100, 26, "Create", 0, 1);
+    ui_button(x + 340, fy, 100, 26, "Cancel", 0, 0);
+    d_text(x + 8, fy + 40, C_DARK, F_SANS, "A name of letters, digits, - and _. Memory 16 to 1024 MB; a disk image 0 to 2047 MB");
+    d_text(x + 8, fy + 58, C_DARK, F_SANS, "(512 or more to install C4IX on it); swap 0 to 2048 MB (C4IX's MMU puts pages there).");
+}
+static void create_lists(struct machines *t, int x, int y) {
+    int r;
+    r = t->csys.sel == 4 ? 4 : 3;
+    ui_drop_list(x + 230, y + 28 + r * FROW, 120, &t->ccpus);
+    ui_drop_list(x + 230, y + 28 + 1 * FROW, 280, &t->csys);
+}
+// the shutting down's page: each machine and how it is, and the buttons
+static void draw_power(struct machines *t, int x, int y, int w, int h) {
+    int k, r, secs;
+    d_text(x + 8, y + 8, C_DARK, F_BOLD, same(t->power_cmd, "reboot") ? "Restarting: the machines shut down first" : "Shutting down: the machines shut down first");
+    d_text(x + 8, y + 30, C_DARK, F_SANS, "Each is asked as its power button asks (SIGTERM), so that it unmounts its disks cleanly.");
+    r = 0; k = CTL + 1;
+    while (k < t->n) {
+        if (t->id[k]) {
+            icon(x + 12, y + 60 + r * ROW_H, t->state[k]);
+            d_text(x + 36, y + 62 + r * ROW_H, C_DARK, F_SANS, mname(t, k));
+            d_text(x + 220, y + 62 + r * ROW_H, C_DARK, F_SANS, t->state[k] == S_RUN ? "shutting down..." : "stopped");
+            ++r;
+        }
+        ++k;
+    }
+    secs = (now_ms() - t->power) / 1000;
+    ui_num(buf, secs); ui_cat(buf, " s; "); ui_num(buf + ui_len(buf), n_running(t)); ui_cat(buf, " still running");
+    d_text(x + 8, y + 72 + r * ROW_H, C_DARK, F_SANS, buf);
+    ui_button(x + 8, y + 100 + r * ROW_H, 160, 26, "Stop them now", 0, secs >= 30);
+    ui_button(x + 180, y + 100 + r * ROW_H, 100, 26, "Cancel", 0, 0);
+}
+static int power_rows(struct machines *t) {
+    int k, n;
+    n = 0; k = CTL + 1; while (k < t->n) { if (t->id[k]) ++n; ++k; }
+    return n;
+}
+
+// ---- Overview: btop's look, in the GUI ----
+//
+// Everything at a glance, as btop lays it out: the processors across the
+// top (all of them busy, the last minute, and each one's bar and share),
+// then memory and disks side by side, the network under them, and on the
+// right the machines and the control C4IX's busiest tasks.
+static void box(int x, int y, int w, int h, char *title) {
+    d_recto(x, y, w, h, C_SHADOW);
+    d_rect(x + 8, y - 6, ui_len(title) * 7 + 8, 12, C_FACE);
+    d_text(x + 12, y - 7, C_TITLE, F_BOLD, title);
+}
+// a bar with its share at the right: "P0 [=====    ] 45%"
+static void pbar(int x, int y, int w, char *label, int pct, int col) {
+    char s[12];
+    d_text(x, y, C_DARK, F_SANS, label);
+    d_rect(x + 34, y + 3, w - 34 - 40, 8, C_BLACK);
+    if (pct > 0) d_rect(x + 35, y + 4, (w - 36 - 40) * (pct > 100 ? 100 : pct) / 100, 6, col);
+    if (pct < 0) ui_cpy(s, "-"); else { ui_num(s, pct); ui_cat(s, "%"); }
+    d_text(x + w - ui_len(s) * 6 - 2, y, C_DARK, F_BOLD, s);
+}
+// a bar for a narrow box: LABEL and the share, the bar, then "V of TOTAL"
+static void nbar(int x, int y, int w, char *label, long long v, long long total, int col) {
+    char s[40], t2[24];
+    int fill;
+    d_text(x, y, C_DARK, F_SANS, label);
+    if (v < 0 || total <= 0) ui_cpy(s, "-");
+    else { ui_num(s, (int)(v * 100 / total)); ui_cat(s, "%"); }
+    d_text(x + w - ui_len(s) * 6 - 2, y, C_DARK, F_BOLD, s);
+    d_rect(x, y + 15, w, 7, C_BLACK);
+    if (v > 0 && total > 0) { fill = (int)(v * (w - 2) / total); if (fill > w - 2) fill = w - 2; d_rect(x + 1, y + 16, fill, 5, col); }
+    if (v >= 0 && total > 0) { kbfmt(v, s); ui_cat(s, " of "); kbfmt(total, t2); ui_cat(s, t2); d_text(x, y + 24, C_LBL, F_SANS, s); }
+}
+// a machine's state in a word, for the list
+static char *state_word(struct machines *t, int k) {
+    if (k == CTL) return "running";
+    if (t->state[k] == S_RUN) return "running";
+    if (t->state[k] == S_PAUSE) return "paused";
+    if (t->state[k] == S_HALT) return "stopped";
+    return t->id[k] ? "made" : "off";
+}
+// how long c4pc has been up (HOST's uptime, ms): "up 2h 03m"
+static void uptime_text(char *out) {
+    long long ms;
+    int m;
+    line_get(host_buf, "uptime", buf, 30);
+    ms = num_of(buf);
+    m = (int)(ms / 60000);
+    ui_cpy(out, "up "); ui_num(out + 3, m / 60); ui_cat(out, "h ");
+    if (m % 60 < 10) ui_cat(out, "0");
+    ui_num(out + ui_len(out), m % 60); ui_cat(out, "m");
+}
+static void draw_top(struct machines *t, int x, int y, int w, int h) {
+    int ch1, gw, c, n, used, pct, cols, px, py, k, j, lw, rw2, my, mh, nh, yy, i, best, r, all;
+    long long total, given;
+    char s[64], lab[8];
+    // the processors
+    ch1 = h * 36 / 100;
+    box(x, y + 6, w, ch1 - 6, "cpu");
+    uptime_text(s); d_text(x + w - ui_len(s) * 6 - 10, y + 12, C_LBL, F_SANS, s);
+    gw = w - 270;
+    ui_cpy(buf, "all of c4pc's processors busy: "); gfmt(t->ntot ? t->tot[t->ntot - 1] : 0 - 1, G_PCT, buf + ui_len(buf));
+    d_text(x + 10, y + 14, C_DARK, F_SANS, buf);
+    graph(t->tot, t->ntot, x + 10, y + 32, gw - 10, ch1 - 42, 100, G_PCT);
+    n = host_cpus(&used);
+    if (n > MAXP) n = MAXP;
+    cols = n > 6 ? 2 : 1;
+    px = x + gw + 10; py = y + 32;
+    line_get(host_buf, "processor", s, 60);
+    d_text(px, y + 14, C_DARK, F_BOLD, s[0] ? s : "the PC");
+    c = 0;
+    while (c < n) {
+        pct = c < t->npp ? t->ppct[c] : c == 0 && t->nchist[0] ? t->chist[t->nchist[0] - 1] : c < t->ncpu[CTL] ? t->pct[CTL * MAXC + c] : 0 - 1;
+        ui_cpy(lab, "P"); ui_num(lab + 1, c);
+        pbar(px + (c % cols) * 126, py + (c / cols) * 16, cols > 1 ? 120 : 246, lab, pct, pct > 80 ? 0xd06060 : pct > 50 ? 0xd0a040 : 0x60c060);
+        ++c;
+    }
+    j = CTL + 1; k = 0; i = 0; while (j < t->n) { if (t->state[j] == S_RUN) ++k; if (t->id[j] || t->cfg[j]) ++i; ++j; }
+    ui_cpy(s, "machines: "); ui_num(s + 10, k); ui_cat(s, " running of "); ui_num(s + ui_len(s), i);
+    d_text(px, y + ch1 - 22, C_DARK, F_SANS, s);
+    // memory and disks side by side, the network under them; the list on the right
+    my = y + ch1 + 10; mh = h - ch1 - 10;
+    lw = w * 46 / 100; rw2 = w - lw - 8;
+    nh = mh * 30 / 100;
+    box(x, my, lw / 2 - 4, mh - nh - 8, "mem");
+    line_get(host_buf, "memory", buf, 80); total = num_of(buf) * 1024;
+    given = 0; j = CTL; while (j < t->n) { if (j == CTL || up(t, j)) given = given + (long long)t->mb[j] * 1024; ++j; }
+    yy = my + 10;
+    ui_cpy(s, "Total: "); kbfmt(total, s + 7); d_text(x + 8, yy, C_DARK, F_SANS, s);
+    nbar(x + 8, yy + 18, lw / 2 - 20, "Machines", given, total, 0xd0a040);
+    nbar(x + 8, yy + 56, lw / 2 - 20, "Control used", t->hused[CTL], t->heap[CTL], 0xd06060);
+    nbar(x + 8, yy + 94, lw / 2 - 20, "Cached", t->m_cached, t->heap[CTL], 0x40a0d0);
+    nbar(x + 8, yy + 132, lw / 2 - 20, "Swap", t->sused[CTL] >= 0 ? (long long)t->sused[CTL] * 4 : 0 - 1, (long long)t->sslots[CTL] * 4, 0xa060d0);
+    box(x + lw / 2 + 4, my, lw / 2 - 4, mh - nh - 8, "disks");
+    yy = my + 10; px = x + lw / 2 + 12;
+    if (t->has_io) {
+        d_text(px, yy, C_DARK, F_BOLD, "c4pc, all");
+        ui_cpy(s, "R "); gfmt(t->nioh ? t->iohr[t->nioh - 1] : 0, G_KBS, s + ui_len(s));
+        ui_cat(s, " W "); gfmt(t->nioh ? t->iohw[t->nioh - 1] : 0, G_KBS, s + ui_len(s));
+        d_text(px + 8, yy + 14, C_LBL, F_SANS, s);
+        graphc(t->iohr, t->nioh, px, yy + 30, lw / 2 - 20, 20, 0, G_KBS, C_RD);
+        graphc(t->iohw, t->nioh, px, yy + 52, lw / 2 - 20, 20, 0, G_KBS, C_WR);
+        yy = yy + 80;
+    } else { d_text(px, yy, C_LBL, F_SANS, "no disk counts:"); d_text(px, yy + 14, C_LBL, F_SANS, "an older c4pc"); yy = yy + 34; }
+    // each running machine's disks, a line each
+    j = CTL;
+    while (j < t->n && yy + 30 < my + mh - nh - 10) {
+        k = 0;
+        while ((j == CTL || up(t, j)) && k < t->nb[j] && yy + 30 < my + mh - nh - 10) {
+            i = j * MAXB + k;
+            ui_ncpy(s, j == CTL ? "control" : mname(t, j), 12); ui_cat(s, " ");
+            ui_ncpy(s + ui_len(s), ui_base(t->bname + i * BNAME), 12);
+            d_text(px, yy, C_DARK, F_SANS, s);
+            ui_cpy(s, "R "); gfmt(t->nbh[j] ? t->bhr[i * HIST + t->nbh[j] - 1] : 0, G_KBS, s + ui_len(s));
+            ui_cat(s, " W "); gfmt(t->nbh[j] ? t->bhw[i * HIST + t->nbh[j] - 1] : 0, G_KBS, s + ui_len(s));
+            d_text(px + 8, yy + 14, C_LBL, F_SANS, s);
+            yy = yy + 32; ++k;
+        }
+        ++j;
+    }
+    box(x, my + mh - nh, lw, nh - 4, "net");
+    j = CTL; k = 0; while (j < t->n) { if (t->hasnet[j]) ++k; ++j; }
+    if (k) { ui_cpy(s, "the switch, all its machines: "); ui_num(s + ui_len(s), k); ui_cat(s, k == 1 ? " card" : " cards"); }
+    else ui_cpy(s, "no network: c4pc does not say (an older c4pc)");
+    d_text(x + 10, my + mh - nh + 10, C_LBL, F_SANS, s);
+    graphc(t->nall, t->nnall, x + 10, my + mh - nh + 28, lw - 20, nh - 40, 0, G_BPS, 0xa060d0);
+    // the machines, then the control C4IX's busiest tasks
+    px = x + lw + 8;
+    box(px, my, rw2, mh - 4, "proc");
+    yy = my + 10;
+    d_text(px + 8, yy, C_TITLE, F_BOLD, "ID  Machine");
+    d_text(px + rw2 - 210, yy, C_TITLE, F_BOLD, "State");
+    d_text(px + rw2 - 150, yy, C_TITLE, F_BOLD, "CPU/s");
+    d_text(px + rw2 - 82, yy, C_TITLE, F_BOLD, "CPUs");
+    d_text(px + rw2 - 42, yy, C_TITLE, F_BOLD, "MB");
+    yy = yy + 18; j = CTL;
+    while (j < t->n && yy + 16 < my + mh) {
+        if (j == CTL || t->id[j] || t->cfg[j]) {
+            if (j == CTL) ui_cpy(s, "0   control"); else { ui_num(s, t->id[j]); ui_cat(s, t->id[j] < 10 ? "   " : "  "); ui_ncpy(s + ui_len(s), mname(t, j), 14); }
+            d_text(px + 8, yy, C_DARK, F_SANS, s);
+            d_text(px + rw2 - 210, yy, t->state[j] == S_RUN || j == CTL ? 0x60c060 : C_LBL, F_SANS, state_word(t, j));
+            gfmt(j == CTL || t->state[j] == S_RUN ? t->rate[j] : 0 - 1, G_KIPS, s); d_text(px + rw2 - 150, yy, C_DARK, F_SANS, s);
+            ui_num(s, t->ncpu[j]); d_text(px + rw2 - 82, yy, C_DARK, F_SANS, s);
+            ui_num(s, t->mb[j]); d_text(px + rw2 - 42, yy, C_DARK, F_SANS, s);
+            yy = yy + 16;
+        }
+        ++j;
+    }
+    yy = yy + 8;
+    d_text(px + 8, yy, C_TITLE, F_BOLD, "PID Program");
+    d_text(px + rw2 - 150, yy, C_TITLE, F_BOLD, "Mem");
+    d_text(px + rw2 - 60, yy, C_TITLE, F_BOLD, "Cpu%");
+    yy = yy + 18;
+    // its tasks by their share, the largest first
+    all = cs_have ? cs_b.h.ntasks : 0;
+    i = 0; while (i < all) { tord[i] = i; ++i; }
+    i = 0;
+    while (i < all) {
+        best = i; r = i + 1;
+        while (r < all) { if (tpct[tord[r]] > tpct[tord[best]]) best = r; ++r; }
+        r = tord[i]; tord[i] = tord[best]; tord[best] = r;
+        ++i;
+    }
+    i = 0;
+    while (i < all && yy + 16 < my + mh) {
+        r = tord[i];
+        if (cs_b.t[r].id != cs_b.h.idle && memcmp(cs_b.t[r].name, "idle", 4)) {
+            ui_num(s, cs_b.t[r].id); ui_cat(s, cs_b.t[r].id < 10 ? "   " : cs_b.t[r].id < 100 ? "  " : " ");
+            ui_ncpy(s + ui_len(s), cs_b.t[r].name, CPUSTAT_NAME);
+            d_text(px + 8, yy, C_DARK, F_SANS, s);
+            kbfmt(cs_b.t[r].mem / 1024, s); d_text(px + rw2 - 150, yy, C_DARK, F_SANS, s);
+            ui_num(s, tpct[r]); d_text(px + rw2 - 60, yy, C_DARK, F_SANS, s);
+            yy = yy + 16;
+        }
+        ++i;
+    }
+}
+
+// ---- VMware's look: a library on the left, the machine on the right ----
+//
+// The toolbar and the list are the tree's (the same places, VMware's
+// words); on the right the one chosen: its console while it runs, its
+// devices and details and "Power on" while it does not, and its settings
+// -- Hardware and Options, the same form -- a click away.
+static char *vtabs[2];
+static void draw_vmw_dev(struct machines *t, int k, int x, int y, int w) {
+    int r;
+    ui_group(x, y, w, 170, "Devices");
+    r = 0;
+    ui_num(buf, t->mb[k]); ui_cat(buf, " MB"); field(x + 10, y + 20, "Memory", buf);
+    ui_num(buf, t->ncpu[k]); field(x + 10, y + 40, "Processors", buf);
+    if (t->cfg[k] && cfg_read(mname(t, k)) >= 0) {
+        line_get(cfg, "disk", buf, 60); field(x + 10, y + 60, "Hard Disk", buf[0] ? ui_base(buf) : "none");
+        line_get(cfg, "cdrom", buf, 60); field(x + 10, y + 80, "CD/DVD", !buf[0] ? "none" : same(buf, "pc") ? "the PC's drive" : ui_base(buf));
+        line_get(cfg, "swap", buf, 60); field(x + 10, y + 100, "Swap", buf[0] ? ui_base(buf) : "none");
+        line_get(cfg, "mmu", buf, 8); field(x + 10, y + 120, "MMU", same(buf, "no") ? "no" : "yes");
+    }
+    field(x + 10, y + 140, "Display", "the hypervisor's screen");
+}
+static void draw_vmw_details(struct machines *t, int k, int x, int y, int w) {
+    ui_group(x, y, w, 130, "Virtual Machine Details");
+    state_text(t, k, buf); field(x + 10, y + 20, "State", buf);
+    ui_cpy(buf, "/vm/"); ui_cat(buf, mname(t, k)); ui_cat(buf, "/vm.cfg"); field(x + 10, y + 40, "Configuration", t->cfg[k] ? buf : "none (vm new made it)");
+    if (t->cfg[k] && cfg_read(mname(t, k)) >= 0) {
+        line_get(cfg, "system", buf, 30); field(x + 10, y + 60, "System", buf[0] ? buf : "-");
+        line_get(cfg, "autostart", buf, 8); field(x + 10, y + 80, "Start at boot", same(buf, "yes") ? "yes" : "no");
+        line_get(cfg, "boot", buf, 60); field(x + 10, y + 100, "Boots from", same(buf, "-") ? "its disk" : "its system's archive");
+    }
+}
+static void draw_vmw(struct machines *t, int x, int y, int w, int h, int focused) {
+    int k, run;
+    k = t->sel;
+    // its name, large, and its state
+    d_rect(x, y, w, 30, C_FACE);
+    d_text(x + 8, y + 6, C_DARK, F_BOLD, k == 0 ? "c4pc (this PC)" : k == CTL ? "control (this C4IX)" : mname(t, k));
+    state_text(t, k, buf); d_text(x + w - ui_len(buf) * 6 - 10, y + 8, C_LBL, F_SANS, buf);
+    d_rect(x, y + 30, w, 1, C_SHADOW);
+    y = y + 38; h = h - 38;
+    if (k == 0) { draw_host_summary(t, x, y, w, h); return; }
+    if (t->vpage) {
+        vtabs[0] = "Hardware"; vtabs[1] = "Options";
+        ui_tabs(x, y, vtabs, 2, t->vpage - 1);
+        ui_button(x + w - 90, y, 90, 22, "Back", 0, 0);
+        t->tab = t->vpage == 1 ? T_HW : T_OPT;
+        draw_cfgtab(t, x, y + 30, w, focused);
+        return;
+    }
+    run = k == CTL || up(t, k);
+    if (run) {
+        screen_box(t, x, y, w, h - 34);
+        if (k == CTL) d_text(x + 8, y + h - 24, C_LBL, F_SANS, "The control C4IX's own screen: the one you are at.");
+        else {
+            ui_button(x, y + h - 28, 150, 24, "Full Screen (Attach)", 0, 1);
+            d_text(x + 160, y + h - 23, C_LBL, F_SANS, "Ctrl+Alt+Home comes back.");
+        }
+        if (k > CTL) ui_button(x + w - 100, y + h - 28, 100, 24, "Settings...", 0, 0);
+        return;
+    }
+    // not running: VMware's page
+    ui_button(x, y, 280, 26, "Power on this virtual machine", 0, 1);
+    ui_button(x, y + 32, 280, 26, "Edit virtual machine settings", 0, 0);
+    draw_vmw_dev(t, k, x, y + 72, w / 2 - 6);
+    draw_vmw_details(t, k, x + w / 2 + 6, y + 72, w / 2 - 6);
+}
+// its mouse, on the right: 1 if it took the event
+static int vmw_mouse(struct win *w, struct machines *t, int ev, int x, int y, int cw, int ch) {
+    int px, py, pw, ph, k, j;
+    k = t->sel;
+    px = TREE_W + 18; pw = cw - TREE_W - 30;
+    py = TOOL_H + 46; ph = ch - TOOL_H - 80;
+    if (k == 0) return 0;
+    if (t->vpage) {
+        if (guest(t, k) && t->form_row == k && form_mouse(w, t, ev, x, y, px, py + 30, pw)) return 1;
+        if (ev != E_DOWN) return 0;
+        if (ui_hit(x, y, px + pw - 90, py, 90, 22)) { t->vpage = 0; t->form_row = 0 - 1; t->shown = 0 - 1; return 1; }
+        vtabs[0] = "Hardware"; vtabs[1] = "Options";
+        j = ui_tab_hit(x, y, px, py, vtabs, 2);
+        if (j >= 0) { t->vpage = j + 1; t->form_row = 0 - 1; return 1; }
+        return 0;
+    }
+    if (ev != E_DOWN) return 0;
+    if (k == CTL || up(t, k)) {
+        if (k > CTL && ui_hit(x, y, px, py + ph - 28, 150, 24)) { attach_one(t, k); return 1; }
+        if (k > CTL && ui_hit(x, y, px + pw - 100, py + ph - 28, 100, 24)) { t->vpage = 1; t->form_row = 0 - 1; return 1; }
+        return 0;
+    }
+    if (ui_hit(x, y, px, py, 280, 26)) { start_one(t, k); return 1; }
+    if (ui_hit(x, y, px, py + 32, 280, 26)) { t->vpage = 1; t->form_row = 0 - 1; return 1; }
+    return 0;
+}
+
+// ---- View: which look, kept in /etc/machines.cfg ----
+static void view_marks(int v) {
+    vi_prox[0] = 0; vi_vmw[0] = 0;
+    if (v == 0) { vi_prox[0] = WK_CHECKED; ui_cpy(vi_prox + 1, "Proxmox-style: a tree and tabs"); }
+    else ui_cpy(vi_prox, "Proxmox-style: a tree and tabs");
+    if (v == 1) { vi_vmw[0] = WK_CHECKED; ui_cpy(vi_vmw + 1, "VMware-style: a library and the machine"); }
+    else ui_cpy(vi_vmw, "VMware-style: a library and the machine");
+    view_items[0] = vi_prox; view_items[1] = vi_vmw; view_items[2] = 0;
+    view_menu[0].title = "View"; view_menu[0].items = view_items;
+}
+static void view_set(struct machines *t, int v) {
+    int fd;
+    t->view = v ? 1 : 0; t->vpage = 0; t->shown = 0 - 1; t->form_row = 0 - 1;
+    view_marks(t->view);
+    umkdir("/etc");
+    if ((fd = uopen("/etc/machines.cfg", O_WR + O_CREATE + O_TRUNCATE)) >= 0) { write(fd, t->view ? "view 1\n" : "view 0\n", 7); uclose(fd); }
+}
+void machines_command(struct win *w, int menu, int item) {
+    if (menu == 0 && (item == 0 || item == 1)) { view_set(S(w), item); grab(S(w)); }
+    mark_win_dirty(w);
+}
+
+void machines_draw(struct win *w, int ox, int oy, int cw, int ch, int focused) {
+    struct machines *t;
+    int k, y, rx, rw, bx;
+    t = S(w);
+    tabs[0] = "Summary"; tabs[1] = "Console"; tabs[2] = "Hardware"; tabs[3] = "Options"; tabs[4] = "Load"; tabs[5] = "Overview"; tabs[6] = "Log";
+    d_rect(ox, oy, cw, ch, C_FACE);
+    // the toolbar: the same buttons in both looks, VMware's words in its
+    ui_button(ox + 6, oy + 5, 100, 24, t->view ? "New VM" : "Create VM", 0, 0);
+    bx = ox + cw - 6 - N_TB * TB;
+    ui_button(bx, oy + 5, TBW, 24, t->view ? "Power On" : "Start", 0, 0);
+    ui_button(bx + TB, oy + 5, TBW, 24, t->view ? "Shut Down" : "Shutdown", 0, 0);
+    ui_button(bx + 2 * TB, oy + 5, TBW, 24, t->view ? "Power Off" : "Stop", 0, 0);
+    ui_button(bx + 3 * TB, oy + 5, TBW, 24, "Restart", 0, 0);
+    ui_button(bx + 4 * TB, oy + 5, TBW, 24, guest(t, t->sel) && t->state[t->sel] == S_PAUSE ? "Resume" : t->view ? "Suspend" : "Pause", 0, 0);
+    ui_button(bx + 5 * TB, oy + 5, TBW, 24, t->view ? "Full Screen" : "Attach", 0, 0);
+    ui_button(bx + 6 * TB, oy + 5, TBW, 24, "Delete", 0, 0);
+    // the tree: c4pc, and under it the control C4IX and the machines
+    d_rect(ox + 4, oy + TOOL_H, TREE_W, ch - TOOL_H - 26, C_WHITE);
+    d_bevel(ox + 4, oy + TOOL_H, TREE_W, ch - TOOL_H - 26, B_SUNKEN);
+    y = oy + TOOL_H + 4;
+    k = 0;
+    while (k < t->n) {
+        if (k == t->sel) d_rect(ox + 6, y - 1, TREE_W - 4, ROW_H - 2, C_SEL);
+        if (k == 0) { d_icon(K_VMS, ox + 10, y + 1); d_text(ox + 30, y + 3, k == t->sel ? C_WHITE : C_DARK, F_BOLD, t->view ? "c4pc (this PC)" : "c4pc"); }
+        else {
+            if (!t->view) d_rect(ox + 14, y + 2, 1, ROW_H - 6, C_SHADOW);
+            icon(ox + 22, y + 2, k == CTL ? S_RUN : t->state[k]);
+            buf[0] = 0;
+            if (k == CTL) ui_cpy(buf, "0 control (this C4IX)");
+            else { if (t->id[k]) { ui_num(buf, t->id[k]); ui_cat(buf, " "); } ui_cat(buf, mname(t, k)); }
+            d_text(ox + 44, y + 3, k == t->sel ? C_WHITE : C_DARK, k == CTL ? F_BOLD : F_SANS, buf);
+        }
+        y = y + ROW_H;
+        ++k;
+    }
+    // the page
+    rx = ox + TREE_W + 10; rw = cw - TREE_W - 14;
+    if (t->power || t->create) {
+        d_rect(ox + 2, oy + TOOL_H, cw - 4, ch - TOOL_H - 26, C_FACE);
+        if (t->power) draw_power(t, ox + 8, oy + TOOL_H + 4, cw - 16, ch - TOOL_H - 34);
+        else { draw_create(t, ox + 8, oy + TOOL_H + 4, cw - 16, focused); create_lists(t, ox + 8, oy + TOOL_H + 4); }
+        d_bevel(ox + 2, oy + ch - 22, cw - 4, 20, B_SUNKEN);
+        d_text(ox + 8, oy + ch - 18, C_DARK, F_SANS, t->status);
+        return;
+    }
+    if (t->view) {
+        // VMware's: the machine on the right
+        d_bevel(rx, oy + TOOL_H, rw, ch - TOOL_H - 26, B_RAISED);
+        draw_vmw(t, rx + 8, oy + TOOL_H + 8, rw - 16, ch - TOOL_H - 26 - 16, focused);
+        d_bevel(ox + 2, oy + ch - 22, cw - 4, 20, B_SUNKEN);
+        d_text(ox + 8, oy + ch - 18, C_DARK, F_SANS, t->status);
+        if (t->vpage && guest(t, t->sel) && t->form_row == t->sel) draw_form_lists(t, rx + 8, oy + TOOL_H + 46 + 30);
+        return;
+    }
+    d_bevel(rx, oy + PAGE_Y, rw, ch - PAGE_Y - 26, B_RAISED);
+    ui_tabs(rx + 4, oy + TAB_Y, tabs, N_TABS, t->tab);
+    if (t->tab == T_SUM) draw_summary(t, rx + 8, oy + PAGE_Y + 10, rw - 16, ch - PAGE_Y - 44);
+    else if (t->tab == T_CON) draw_console(t, rx + 8, oy + PAGE_Y + 8, rw - 16, ch - PAGE_Y - 40);
+    else if (t->tab == T_HW || t->tab == T_OPT) draw_cfgtab(t, rx + 8, oy + PAGE_Y + 10, rw - 16, focused);
+    else if (t->tab == T_LOAD) draw_load(t, rx + 8, oy + PAGE_Y + 10, rw - 16, ch - PAGE_Y - 44);
+    else if (t->tab == T_TOP) draw_top(t, rx + 8, oy + PAGE_Y + 10, rw - 16, ch - PAGE_Y - 44);
+    else draw_log(t, rx + 8, oy + PAGE_Y + 8, rw - 16, ch - PAGE_Y - 40);
+    d_bevel(ox + 2, oy + ch - 22, cw - 4, 20, B_SUNKEN);
+    d_text(ox + 8, oy + ch - 18, C_DARK, F_SANS, t->status);
+    // an open dropdown's list, over the rest
+    if ((t->tab == T_HW || t->tab == T_OPT) && guest(t, t->sel) && t->form_row == t->sel) draw_form_lists(t, rx + 8, oy + PAGE_Y + 10);
+}
+
+// ---- input ----
+
+// the form's mouse: its row's field, drop, Browse, check; Apply, Revert.
+// 1 if it took the event
+static int form_mouse(struct win *w, struct machines *t, int ev, int x, int y, int fx, int fy, int fwid) {
+    int f, first, last, r, ry, fw, k;
+    tab_fields(t->tab, &first, &last);
+    // an open list first: it is over the rest
+    f = first; r = 0;
+    while (f <= last) {
+        if (is_drop_field(f) && drop_for(t, f)->open) {
+            k = ui_drop_mouse(ev, x, y, fx + FLX, fy + 8 + r * FROW, 220, drop_for(t, f));
+            if (k == 2 && f == F_BOOT) bootfrom_args(t, t->dboot.sel);
+            if (k) return 1;
+        }
+        ++f; ++r;
+    }
+    if (ev != E_DOWN && ev != E_DBL) return 0;
+    f = first; r = 0;
+    while (f <= last) {
+        ry = fy + 8 + r * FROW;
+        fw = fwid - FLX - 16;
+        if (is_path_field(f)) fw = fw - 90;
+        if (is_drop_field(f)) { if (ui_drop_mouse(ev, x, y, fx + FLX, ry, 220, drop_for(t, f))) { t->focus = 0 - 1; return 1; } }
+        else if (f == F_AUTO) { if (ui_hit(x, y, fx + FLX, ry, 300, 22)) { t->fauto = !t->fauto; return 1; } }
+        else if (ui_hit(x, y, fx + FLX, ry, fw, 22)) {
+            t->focus = f; t->fcaret[f] = ui_field_hit(x, fx + FLX, fw, fv(t, f), t->fcaret[f]);
+            return 1;
+        }
+        if (is_path_field(f) && ui_hit(x, y, fx + FLX + fw + 8, ry, 82, 22)) {
+            ui_ncpy(browse, fv(t, f)[0] && !same(fv(t, f), "pc") && !same(fv(t, f), "-") ? fv(t, f) : "/vm/", WK_PATH - 1);
+            wk_filebox(w->id, A_BROWSE + f, 0, "*", browse, WK_PATH);
+            return 1;
+        }
+        ++f; ++r;
+    }
+    ry = fy + 8 + r * FROW + 8;
+    if (ui_hit(x, y, fx + FLX, ry, 90, 26)) { form_apply(t); return 1; }
+    if (ui_hit(x, y, fx + FLX + 100, ry, 90, 26)) { form_load(t, t->sel); say(t, "As vm.cfg has it."); return 1; }
+    return 0;
+}
+// Create VM's mouse
+static void create_mouse(struct win *w, struct machines *t, int ev, int x, int y, int cx, int cy, int cwid) {
+    int f, r, fy, fw, k, isor;
+    isor = t->csys.sel == 4;
+    // an open list first
+    if (t->csys.open) {
+        k = ui_drop_mouse(ev, x, y, cx + 230, cy + 28 + FROW, 280, &t->csys);
+        if (k == 2 && !t->cmb_said) { ui_num(cv(t, CF_MB), sys_mb[t->csys.sel]); t->ccaret[CF_MB] = ui_len(cv(t, CF_MB)); }
+        if (k) return;
+    }
+    if (t->ccpus.open) { if (ui_drop_mouse(ev, x, y, cx + 230, cy + 28 + (isor ? 4 : 3) * FROW, 120, &t->ccpus)) return; }
+    if (ev != E_DOWN && ev != E_DBL) return;
+    f = 0; r = 0;
+    while (f < N_CF) {
+        if (f == CF_ISO && !isor) { ++f; continue; }
+        fy = cy + 28 + r * FROW;
+        fw = cwid - 230 - 16 - (f == CF_ISO ? 90 : 0);
+        if (f != CF_NAME && f != CF_ISO) fw = 120;
+        if (f == CF_SYS) { if (ui_drop_mouse(ev, x, y, cx + 230, fy, 280, &t->csys)) return; }
+        else if (f == CF_CPUS) { if (ui_drop_mouse(ev, x, y, cx + 230, fy, 120, &t->ccpus)) return; }
+        else if (f == CF_AUTO) { if (ui_hit(x, y, cx + 230, fy, 300, 22)) { t->cauto = !t->cauto; return; } }
+        else if (ui_hit(x, y, cx + 230, fy, fw, 22)) { t->cfocus = f; t->ccaret[f] = ui_field_hit(x, cx + 230, fw, cv(t, f), t->ccaret[f]); return; }
+        if (f == CF_ISO && ui_hit(x, y, cx + 230 + fw + 8, fy, 82, 22)) {
+            ui_ncpy(browse, cv(t, f)[0] ? cv(t, f) : "/", WK_PATH - 1);
+            wk_filebox(w->id, A_CBROWSE + f, 0, "*.iso", browse, WK_PATH);
+            return;
+        }
+        ++f; ++r;
+    }
+    fy = cy + 28 + r * FROW + 10;
+    if (ui_hit(x, y, cx + 230, fy, 100, 26)) create_go(t);
+    else if (ui_hit(x, y, cx + 340, fy, 100, 26)) { t->create = 0; say(t, "Not made."); }
+}
+
+void machines_mouse(struct win *w, int ev, int x, int y, int cw, int ch) {
+    struct machines *t;
+    int k, rx, rw, bx, top;
+    t = S(w);
+    if (t->power) {
+        if (ev != E_DOWN) return;
+        // Stop them now, or Cancel (they go on shutting down; C4IX does not)
+        k = power_rows(t);
+        if (ui_hit(x, y, 16, TOOL_H + 4 + 100 + k * ROW_H, 160, 26)) {
+            k = CTL + 1;
+            while (k < t->n) { if (t->state[k] == S_RUN) hv(C_STOP, t->id[k], 1, 0, 0); ++k; }
+            say(t, "Stopped at once.");
+        } else if (ui_hit(x, y, 188, TOOL_H + 4 + 100 + k * ROW_H, 100, 26)) {
+            t->power = 0;
+            say(t, "Shutting down C4IX was cancelled; the machines asked to shut down go on doing so.");
+        }
+        mark_win_dirty(w);
+        return;
+    }
+    if (t->create) { create_mouse(w, t, ev, x, y, 8, TOOL_H + 4, cw - 16); mark_win_dirty(w); return; }
+    rx = TREE_W + 10; rw = cw - TREE_W - 14;
+    // VMware's look: the right side's own
+    if (t->view && vmw_mouse(w, t, ev, x, y, cw, ch)) { grab(t); mark_win_dirty(w); return; }
+    // the Log's scroll bar and wheel
+    if (!t->view && t->tab == T_LOG) {
+        if (ev == E_WHEEL) {
+            top = t->ltop < 0 ? (t->ln > t->lrows ? t->ln - t->lrows : 0) : t->ltop;
+            top = top + y * 3;
+            if (top >= t->ln - t->lrows) top = 0 - 1;
+            else if (top < 0) top = 0;
+            t->ltop = top;
+            mark_win_dirty(w);
+            return;
+        }
+        if (ev == E_MOVE && ui_scroll_active()) {
+            top = ui_scroll_drag(rx + 8 + rw - 16 - 16, PAGE_Y + 8, y);
+            if (top >= 0) { t->ltop = top >= t->ln - t->lrows ? 0 - 1 : top; mark_win_dirty(w); }
+            return;
+        }
+        if (ev == E_UP) { ui_scroll_end(); return; }
+        if (ev == E_DOWN) {
+            top = t->ltop < 0 ? (t->ln > t->lrows ? t->ln - t->lrows : 0) : t->ltop;
+            top = ui_scroll_click(x, y, rx + 8 + rw - 16 - 16, PAGE_Y + 8, ch - PAGE_Y - 40, t->ln, t->lrows, top);
+            if (top >= 0) { t->ltop = top >= t->ln - t->lrows ? 0 - 1 : top; mark_win_dirty(w); return; }
+        }
+    }
+    // the form (an open list takes moves and lets-go too)
+    if (!t->view && (t->tab == T_HW || t->tab == T_OPT) && guest(t, t->sel) && t->form_row == t->sel) {
+        if (form_mouse(w, t, ev, x, y, rx + 8, PAGE_Y + 10, rw - 16)) { mark_win_dirty(w); return; }
+    }
+    if (ev != E_DOWN && ev != E_DBL) return;
+    bx = cw - 6 - N_TB * TB;
+    if (ui_hit(x, y, 6, 5, 100, 24)) { create_open(t); mark_win_dirty(w); return; }
+    if (y >= 5 && y < 29 && x >= bx) {
+        k = (x - bx) / TB;
+        if (k == 0) start_one(t, t->sel);
+        else if (k == 1) stop_one(t, t->sel, 0);
+        else if (k == 2) stop_one(t, t->sel, 1);
+        else if (k == 3 && guest(t, t->sel) && t->state[t->sel] == S_RUN) { t->restart = t->id[t->sel]; stop_one(t, t->sel, 1); }
+        else if (k == 3) start_one(t, t->sel);
+        else if (k == 4) pause_one(t, t->sel);
+        else if (k == 5) attach_one(t, t->sel);
+        else if (k == 6) delete_ask(w, t->sel);
+        mark_win_dirty(w);
+        return;
+    }
+    if (ui_hit(x, y, 4, TOOL_H, TREE_W, ch - TOOL_H - 26)) {
+        k = (y - TOOL_H - 4) / ROW_H;
+        if (k >= 0 && k < t->n && k != t->sel) { t->sel = k; t->shown = 0 - 1; t->ltop = 0 - 1; t->form_row = 0 - 1; t->vpage = 0; logbuf[0] = 0; grab(t); }
+        if (ev == E_DBL && guest(t, k) && t->state[k] == S_RUN) hv(C_ATTACH, t->id[k], 0, 0, 0);
+        mark_win_dirty(w);
+        return;
+    }
+    if (t->view) return;
+    k = ui_tab_hit(x, y, rx + 4, TAB_Y, tabs, N_TABS);
+    if (k >= 0) { t->tab = k; t->shown = 0 - 1; t->ltop = 0 - 1; t->form_row = 0 - 1; logbuf[0] = 0; grab(t); mark_win_dirty(w); return; }
+    // Load's own tabs
+    if (t->tab == T_LOAD) {
+        ltabs[0] = "CPU"; ltabs[1] = "Disk"; ltabs[2] = "Memory"; ltabs[3] = "Network";
+        k = ui_tab_hit(x, y, rx + 8, PAGE_Y + 10, ltabs, N_LTABS);
+        if (k >= 0) { t->ltab = k; mark_win_dirty(w); return; }
+    }
+    if (t->tab == T_CON && guest(t, t->sel) && ui_hit(x, y, rx + 8 + (rw - 16 - 220) / 2, ch - 40 - 58 + 8, 220, 26)) {
+        attach_one(t, t->sel);
+        return;
+    }
+}
+
+void machines_key(struct win *w, int code, int ch, int mods) {
+    struct machines *t;
+    int f, first, last;
+    t = S(w);
+    if (t->create) {
+        if (code == KEY_ESC) { t->create = 0; say(t, "Not made."); }
+        else if (t->csys.open) { if (ui_drop_key(&t->csys, code) == 2 && !t->cmb_said) { ui_num(cv(t, CF_MB), sys_mb[t->csys.sel]); t->ccaret[CF_MB] = ui_len(cv(t, CF_MB)); } }
+        else if (t->ccpus.open) ui_drop_key(&t->ccpus, code);
+        else if (code == KEY_ENTER) create_go(t);
+        else if (code == KEY_TAB) {
+            f = t->cfocus;
+            while (1) { f = (f + 1) % N_CF; if (f == CF_NAME || f == CF_MB || f == CF_DISK || f == CF_SWAP || (f == CF_ISO && t->csys.sel == 4)) break; }
+            t->cfocus = f;
+        } else if (t->cfocus == CF_MB || t->cfocus == CF_DISK || t->cfocus == CF_SWAP) {
+            if (ui_numfield_key(cv(t, t->cfocus), 9, t->ccaret + t->cfocus, code, ch, mods) && t->cfocus == CF_MB) t->cmb_said = 1;
+        } else if (t->cfocus >= 0) ui_field_key(cv(t, t->cfocus), 127, t->ccaret + t->cfocus, code, ch, mods);
+        mark_win_dirty(w);
+        return;
+    }
+    // the form's field with the keyboard
+    if ((t->view ? t->vpage != 0 : t->tab == T_HW || t->tab == T_OPT) && guest(t, t->sel) && t->form_row == t->sel) {
+        tab_fields(t->tab, &first, &last);
+        f = first;
+        while (f <= last) {
+            if (is_drop_field(f) && drop_for(t, f)->open) {
+                if (ui_drop_key(drop_for(t, f), code) == 2 && f == F_BOOT) bootfrom_args(t, t->dboot.sel);
+                mark_win_dirty(w);
+                return;
+            }
+            ++f;
+        }
+        if (t->focus >= first && t->focus <= last) {
+            if (code == KEY_ENTER) form_apply(t);
+            else if (code == KEY_ESC) t->focus = 0 - 1;
+            else if (code == KEY_TAB) {
+                f = t->focus;
+                while (1) { ++f; if (f > last) f = first; if (!is_drop_field(f) && f != F_AUTO) break; }
+                t->focus = f;
+            } else if (t->focus == F_MB) ui_numfield_key(fv(t, F_MB), 5, t->fcaret + F_MB, code, ch, mods);
+            else ui_field_key(fv(t, t->focus), 127, t->fcaret + t->focus, code, ch, mods);
+            mark_win_dirty(w);
+            return;
+        }
+    }
+    if (code == KEY_UP && t->sel > 0) { --t->sel; t->shown = 0 - 1; t->form_row = 0 - 1; t->ltop = 0 - 1; t->vpage = 0; logbuf[0] = 0; }
+    else if (code == KEY_DOWN && t->sel < t->n - 1) { ++t->sel; t->shown = 0 - 1; t->form_row = 0 - 1; t->ltop = 0 - 1; t->vpage = 0; logbuf[0] = 0; }
+    else if (code == KEY_TAB && (mods & M_CTRL)) { t->tab = (t->tab + 1) % N_TABS; t->form_row = 0 - 1; t->ltop = 0 - 1; logbuf[0] = 0; }
+    else if (!t->view && t->tab == T_LOG && (code == KEY_PGUP || code == KEY_PGDN)) {
+        f = t->ltop < 0 ? (t->ln > t->lrows ? t->ln - t->lrows : 0) : t->ltop;
+        f = f + (code == KEY_PGUP ? 0 - t->lrows : t->lrows);
+        if (f < 0) f = 0;
+        t->ltop = f >= t->ln - t->lrows ? 0 - 1 : f;
+    }
+    else return;
+    grab(t);
+    mark_win_dirty(w);
+}
+
+void machines_answer(struct win *w, int action, int yes) {
+    struct machines *t;
+    t = S(w);
+    if (action == A_DEL) { if (yes) delete_one(t, t->sel); mark_win_dirty(w); return; }
+    if (action >= A_BROWSE && action < A_BROWSE + N_F && yes) {
+        ui_ncpy(fv(t, action - A_BROWSE), browse, 127);
+        t->fcaret[action - A_BROWSE] = ui_len(fv(t, action - A_BROWSE));
+    }
+    if (action == A_CBROWSE + CF_ISO && yes) { ui_ncpy(cv(t, CF_ISO), browse, 127); t->ccaret[CF_ISO] = ui_len(cv(t, CF_ISO)); }
+    mark_win_dirty(w);
+}
 // shell.c -- the C4IX desktop's shell, over the window kit (src/winkit).
 // docs/c4ix-desktop.md.
 //
@@ -6953,7 +9270,7 @@ int wk_readdir(char *dir, int i, char *name) { return ureaddir(dir, i, name); }
 #define printf uprintf
 #include "wkgui.h"
 
-enum { START_W = 200, N_ICONS = 6 };
+enum { START_W = 200, N_ICONS = 8, K_INSTALL = 0 - 9, T_HV = 9 };
 // the sound card's master volume (libjs/guest/snd.h), written here and
 // not through snd.c: the desktop is linked whole by the host's Makefile
 // too, without the card's functions
@@ -6981,16 +9298,58 @@ static int cur_sort;               // Files' order: SORT_* * 2, plus 1 for desce
 static int cur_tree = 180;         // Files' folder tree: its width (its splitter)
 // The sizes offered: the window kit lays itself out at any of them, and
 // the page scales the display to its pane. 640x480 still fits Settings,
-// the Go menu and the desktop's icons.
-enum { N_SIZES = 3 };
-static int size_w[N_SIZES] = { 640, 800, 1024 }, size_h[N_SIZES] = { 480, 600, 768 };
-static char *size_names[N_SIZES] = { "640x480", "800x600", "1024x768" };
+// the Go menu and the desktop's icons. Where the display has modes of its
+// own (c4pc on a PC: VMware's SVGA II, the BGA), the sizes offered are
+// those, and the screen is put in the one chosen (GUI_MODE), the desktop
+// drawn its size, pixel for pixel; the first choice is the mode the screen
+// is in.
+enum { MAX_SIZES = 32, SIZE_NAME = 12 };
+static int size_w[MAX_SIZES], size_h[MAX_SIZES];
+static char size_names[MAX_SIZES * SIZE_NAME];
+static int n_sizes, has_modes;
 static int cur_size;
+
+static void sizes_init() {
+    int v, i, cur;
+    n_sizes = 0; cur = 0 - 1;
+    if (*(int *)GUI_CAPS & GUI_CAP_MODES) {
+        while (n_sizes < MAX_SIZES) {
+            *(int *)GUI_MODEIX = n_sizes;
+            v = *(int *)GUI_MODEWH;
+            if (!v) break;
+            size_w[n_sizes] = (v >> 16) & 0xffff; size_h[n_sizes] = v & 0xffff;
+            ++n_sizes;
+        }
+        v = *(int *)GUI_MODE;
+        i = 0;
+        while (i < n_sizes) { if (size_w[i] == ((v >> 16) & 0xffff) && size_h[i] == (v & 0xffff)) cur = i; ++i; }
+    }
+    has_modes = n_sizes > 0;
+    if (!has_modes) {
+        n_sizes = 3;
+        size_w[0] = 640; size_h[0] = 480; size_w[1] = 800; size_h[1] = 600; size_w[2] = 1024; size_h[2] = 768;
+        cur = 1;
+    } else if (cur < 0) cur = 0;
+    i = 0;
+    while (i < n_sizes) {
+        ui_num(size_names + i * SIZE_NAME, size_w[i]);
+        ui_cat(size_names + i * SIZE_NAME, "x");
+        ui_num(size_names + i * SIZE_NAME + ui_len(size_names + i * SIZE_NAME), size_h[i]);
+        ++i;
+    }
+    cur_size = cur;
+}
+// the screen in the size chosen, where it has modes
+static void mode_apply() {
+    if (has_modes) *(int *)GUI_MODE = (size_w[cur_size] << 16) | size_h[cur_size];
+}
 static int cur_vol, cur_mute;      // the volume, 0-100 as the tray shows it, and muted
 static int cur_font, cur_fsize;    // the interface's face and size (the kit's, wk_font_use)
 
 static void theme_init() {
-    cur_scheme = T_MODERN; cur_bg = 0 - 1; cur_wall = 1; cur_saver = 1; cur_wait = 5; wk.style = S_FLAT;
+    // the hypervisor's control C4IX looks its own (Settings can change it)
+    cur_scheme = (__c4_info() & C4I_HV_BIT) ? T_HV : T_MODERN;
+    cur_bg = 0 - 1; cur_wall = 1; cur_saver = 1; cur_wait = 5; wk.style = S_FLAT;
     cur_size = 1; cur_vol = 100; cur_mute = 0; cur_font = 0; cur_fsize = 1;
 }
 static void theme_apply() { wk_scheme_use(cur_scheme, cur_bg); wk_font_use(cur_font, cur_fsize); }
@@ -7045,7 +9404,7 @@ static void theme_load() {
             k = cfg_num(cfg + i + 4, &v);
             cfg_num(cfg + i + 5 + k, &h);
             k = 0;
-            while (k < N_SIZES) { if (size_w[k] == v && size_h[k] == h) cur_size = k; ++k; }
+            while (k < n_sizes) { if (size_w[k] == v && size_h[k] == h) cur_size = k; ++k; }
         }
         if (cfg[i] == 'v' && cfg[i + 1] == 'o' && cfg[i + 2] == 'l' && cfg[i + 3] == ' ') { cfg_num(cfg + i + 4, &v); if (v >= 0 && v <= 100) cur_vol = v; }
         if (cfg[i] == 'm' && cfg[i + 1] == 'u' && cfg[i + 4] == ' ') { cfg_num(cfg + i + 5, &v); cur_mute = v != 0; }
@@ -7135,12 +9494,14 @@ void theme_set_font(int face, int size) {
 
 // The screen's size: asked of the display now (the page sizes its canvas,
 // the kit lays the windows out again, the picture is stretched to it)
-int display_count() { return N_SIZES; }
-char *display_name(int i) { return i >= 0 && i < N_SIZES ? size_names[i] : ""; }
+int display_count() { return n_sizes; }
+int display_modes() { return has_modes; }
+char *display_name(int i) { return i >= 0 && i < n_sizes ? size_names + i * SIZE_NAME : ""; }
 int display_cur() { return cur_size; }
 void display_set(int i) {
-    if (i < 0 || i >= N_SIZES) return;
+    if (i < 0 || i >= n_sizes) return;
     cur_size = i;
+    mode_apply();
     theme_save();
     if (wk.sw != size_w[i] || wk.sh != size_h[i]) wk_screen(size_w[i], size_h[i]);
     wk_redraw_all();
@@ -7165,29 +9526,178 @@ void saver_preview() {
 
 // ---- the desktop: its picture, and its icons ----------------------------------------
 
-static char *icon_labels[N_ICONS] = { "Filesystem", "Terminal", "Text Editor", "IDE", "Calculator", "System Monitor" };
-static int icon_kinds[N_ICONS] = { 0, K_TERM, K_NOTE, K_EDIT, K_CALC, K_TASKS };
+static char *icon_labels[N_ICONS] = { "Filesystem", "Terminal", "Text Editor", "IDE", "Calculator", "System Monitor", "Machines", "Install C4IX" };
+static int icon_kinds[N_ICONS] = { 0, K_TERM, K_NOTE, K_EDIT, K_CALC, K_TASKS, K_VMS, K_INSTALL };
+// the icons shown: Install C4IX's only where it can be (installable)
+static int n_icons = N_ICONS - 2;
 
+// is one of BUF's lines WANT
+static int has_line(char *buf, char *want) {
+    char *p;
+    int k;
+    p = buf;
+    while (*p) {
+        k = 0;
+        while (want[k] && p[k] == want[k]) ++k;
+        if (!want[k] && (p[k] == 10 || p[k] == 13 || !p[k])) return 1;
+        while (*p && *p != 10) ++p;
+        if (*p) ++p;
+    }
+    return 0;
+}
+// VMware's clipboard, as c4pc's VMware drive has it (src/c4pc/pc/vmware.c):
+// its file clipboard is the host's text, and clipboard.set written is
+// the host's from then on. The drive is the one whose N:.c4pc-drive says
+// "kind vmware"; it is written as persist writes drive 1, by the disk's
+// registers (uioperm under the MMU).
+enum { VD_FD = 0x124, VD_WNAME = 0x178, VD_WADDR = 0x17c, VD_WLEN = 0x180, VD_WCLOSE = 0x184,
+       VD_C4I_MMU = 0x80000, VD_LAST = 4096, VD_MAX = 65536 };
+static int vmw_n = 0 - 2;              // its drive: -2 not looked for yet, -1 none
+static char vmw_last[VD_LAST];         // the host's text last seen (or set from here)
+static int vmw_last_n;
+static char vmw_buf[VD_MAX];
+static int vmw_find() {
+    char name[16], buf[256];
+    int k, n;
+    if (vmw_n != 0 - 2) return vmw_n;
+    vmw_n = 0 - 1;
+    k = 2;
+    while (k < 10 && vmw_n < 0) {
+        name[0] = '0' + k; name[1] = ':'; ustrcpy(name + 2, ".c4pc-drive");
+        if ((n = uslurp(name, buf, 256)) > 0 && has_line(buf, "kind vmware")) vmw_n = k;
+        ++k;
+    }
+    return vmw_n;
+}
+static void vmw_seen(char *s, int n) {
+    if (n > VD_LAST) n = VD_LAST;
+    memcpy(vmw_last, s, n);
+    vmw_last_n = n;
+}
+static int vmw_push(char *s, int n) {
+    char name[24];
+    int fd;
+    name[0] = '0' + vmw_n; name[1] = ':'; ustrcpy(name + 2, "clipboard.set");
+    *(int *)VD_WNAME = (int)name;
+    fd = *(int *)VD_WNAME;
+    if (fd < 0) return 0;
+    if (n > 0) { *(int *)VD_FD = fd; *(int *)VD_WADDR = (int)s; *(int *)VD_WLEN = n; }
+    *(int *)VD_WCLOSE = fd;
+    vmw_seen(s, n);                    // the host has it now: not taken back as new
+    return 1;
+}
+static int vmw_pull(char **s, int *n) {
+    char name[24];
+    int k, i, j;
+    name[0] = '0' + vmw_n; name[1] = ':'; ustrcpy(name + 2, "clipboard");
+    if ((k = uslurp(name, vmw_buf, VD_MAX - 1)) <= 0) return 0;     // the host's has nothing
+    i = 0; j = 0;                      // a Windows host's CR LF, LF
+    while (i < k) { if (vmw_buf[i] != 13) { vmw_buf[j] = vmw_buf[i]; ++j; } ++i; }
+    k = j;
+    if (k == vmw_last_n || (k > VD_LAST && vmw_last_n == VD_LAST))
+        if (!memcmp(vmw_buf, vmw_last, k < VD_LAST ? k : VD_LAST)) return 0;
+    vmw_seen(vmw_buf, k);
+    *s = vmw_buf;
+    *n = k;
+    return 1;
+}
+static void vmw_clip_init() {
+    if (vmw_find() < 0) return;
+    if (__c4_info() & VD_C4I_MMU) uioperm(UIOPERM_DEV);
+    wk_clip_host.push = vmw_push;
+    wk_clip_host.pull = vmw_pull;
+}
+
+// / on a disk (booted from an install): nothing to install or upgrade
+static int root_on_disk() {
+    char buf[512];
+    int k, n;
+    if ((n = uslurp("/proc/mounts", buf, 512)) > 0) {
+        k = 0;
+        while (k + 7 < n) { if (!memcmp(buf + k, " / ext2", 7)) return 1; ++k; }
+    }
+    return 0;
+}
+// booted from c4pc's disc: a CD drive whose label is C4PC (N:.c4pc-drive)
+static int on_disc() {
+    char name[16], buf[512];
+    int k, n;
+    k = 2;
+    while (k < 10) {
+        name[0] = '0' + k; name[1] = ':'; ustrcpy(name + 2, ".c4pc-drive");
+        if ((n = uslurp(name, buf, 512)) > 0 && has_line(buf, "label C4PC")) return 1;
+        ++k;
+    }
+    return 0;
+}
+// the first disk has a partition 1 (/proc/disks: "hd0p1 SECTORS rw ...")
+static int has_hd0p1() {
+    char buf[512];
+    int k, n;
+    if ((n = uslurp("/proc/disks", buf, 511)) <= 0) return 0;
+    buf[n] = 0;
+    k = 0;
+    while (k + 6 < n) { if (!memcmp(buf + k, "hd0p1 ", 6)) return 1; ++k; }
+    return 0;
+}
+// an installed C4IX on hd0 to bring up to the system running (install -u,
+// which checks it is one): booted from c4pc's disc, or a guest of the
+// hypervisor (no CD needed there), and / not on a disk
+static int upgradable() {
+    if (root_on_disk() || !has_hd0p1()) return 0;
+    return (__c4_info() & 0x800000) || on_disc();
+}
+// Booted from c4pc's disc (a CD drive whose label is C4PC: N:.c4pc-drive),
+// and / not on a disk already: install (src/c4ix/user/install.c) can be run
+static int installable() {
+    char buf[512];
+    int k, n;
+    if (root_on_disk()) return 0;
+    // a guest of c4pc's hypervisor with a disk: install needs no CD there
+    // (the hypervisor's window is a device's: uioperm first, under the MMU)
+    if ((__c4_info() & 0x800000) && (n = uslurp("/proc/disks", buf, 511)) > 0) {
+        buf[n] = 0;
+        // a disk with a partition already has it: install has been
+        k = 0;
+        while (k + 6 < n) { if (!memcmp(buf + k, "hd0p1 ", 6)) return 0; ++k; }
+        if (!memcmp(buf, "hd0 ", 4)) return 1;
+    }
+    return on_disc();
+}
+
+// the icons' labels: the scheme's light colour, or white where that is
+// dark (the Hypervisor scheme's is its bevels' 0x45474d, unreadable there)
+static int label_rgb() {
+    int c;
+    c = C_LIGHT;
+    if (((c >> 16) & 255) + ((c >> 8) & 255) + (c & 255) < 384) return 0xffffff;
+    return c;
+}
 static void icon(int x, int y, char *label, int kind) {
     int lw;
     if (kind == 0) {                               // Filesystem
         gui_rect(x + 10, y, 28, 20, C_FACE); d_bevel(x + 10, y, 28, 20, B_RAISED);
         gui_rect(x + 13, y + 3, 22, 14, 0x008080);
         gui_rect(x + 8, y + 22, 32, 8, C_FACE); d_bevel(x + 8, y + 22, 32, 8, B_RAISED);
+    } else if (kind == K_INSTALL) {                // a disk, and an arrow down onto it
+        gui_rect(x + 9, y + 18, 30, 12, C_FACE); d_bevel(x + 9, y + 18, 30, 12, B_RAISED);
+        gui_rect(x + 31, y + 23, 4, 2, 0x00a000);
+        gui_rect(x + 21, y, 6, 10, 0x2050c0);
+        gui_rect(x + 17, y + 10, 14, 2, 0x2050c0); gui_rect(x + 19, y + 12, 10, 2, 0x2050c0); gui_rect(x + 21, y + 14, 6, 2, 0x2050c0);
     } else if (kind == K_TERM) {
         gui_rect(x + 8, y, 32, 26, C_FACE); d_bevel(x + 8, y, 32, 26, B_RAISED);
-        gui_rect(x + 11, y + 3, 26, 18, C_DARK);
+        gui_rect(x + 11, y + 3, 26, 18, 0x000000);
         gui_text2(x + 13, y + 5, 0xc0c0c0, 10, F_MONO, 0, ">_", 2);
         gui_rect(x + 12, y + 28, 24, 3, C_FACE);
     } else {
-        gui_rect(x + 14, y + 4, 20, 24, C_WHITE); gui_recto(x + 14, y + 4, 20, 24, C_SHADOW);
+        gui_rect(x + 14, y + 4, 20, 24, 0xffffff); gui_recto(x + 14, y + 4, 20, 24, C_SHADOW);
         if (kind == K_NOTE) { gui_rect(x + 17, y + 10, 14, 1, 0x4060c0); gui_rect(x + 17, y + 14, 14, 1, 0x4060c0); gui_rect(x + 17, y + 18, 10, 1, 0x4060c0); }
         else d_icon(kind, x + 16, y + 8);
     }
     lw = ui_len(label) * 6;
     // over the picture, a shadow to read it by
     if (wall_shown()) d_text(x + 25 - lw / 2, y + 37, 0x000000, F_SANS, label);
-    d_text(x + 24 - lw / 2, y + 36, C_LIGHT, F_SANS, label);
+    d_text(x + 24 - lw / 2, y + 36, label_rgb(), F_SANS, label);
 }
 
 // under the windows: the picture (or the colour, when only the damage is
@@ -7196,7 +9706,7 @@ static void desktop(int x, int y, int w, int h) {
     int k;
     if (!wall_draw(x, y, w, h) && wk_part) gui_rect(x, y, w, h, C_DESK);
     k = 0;
-    while (k < N_ICONS) {
+    while (k < n_icons) {
         // an icon's label is centred under it and can be wider than it
         if (wk_in_damage(0, 14 + k * 72, 80, 52)) icon(18, 14 + k * 72, icon_labels[k], icon_kinds[k]);
         ++k;
@@ -7214,9 +9724,11 @@ enum { M_GO, M_GAMES, M_GROUPS, N_MENUS = 12, N_GAMES = 128, APPS_MAX = 8192, GO
 struct go_item { char *label; int kind; int opens; char *cmd; int menu; };
 static struct go_item start_items[] = {
     { "Terminal", K_TERM }, { "Files", K_FILES }, { "Text Editor", K_NOTE }, { "IDE", K_EDIT },
-    { "Calculator", K_CALC }, { "System Monitor", K_TASKS }, { "Settings", K_SETTINGS },
+    { "Calculator", K_CALC }, { "System Monitor", K_TASKS }, { "Machines", K_VMS }, { "Settings", K_SETTINGS },
     { "About C4IX", K_ABOUT }, { "-", 0 },
-    { "Games", 0, M_GAMES }, { "Run...", GO_RUN }, { "-", 0 }, { "Power Off...", GO_OFF }
+    { "Games", 0, M_GAMES }, { "Install C4IX...", GO_CMD, 0, "install" }, { "Upgrade C4IX...", GO_CMD, 0, "install -u" },
+    { "Run...", GO_RUN }, { "-", 0 },
+    { "Restart", GO_CMD, 0, "reboot" }, { "Shut Down", GO_CMD, 0, "shutdown" }, { "Exit Desktop", GO_OFF }
 };
 static int n_start;
 // The rows of every menu but Go, each menu's together (games_load)
@@ -7224,6 +9736,15 @@ static struct go_item game_items[N_GAMES];
 static int n_games, n_menus;
 static int menu_first[N_MENUS], menu_n[N_MENUS];
 
+// Go's row that runs CMD taken out (one that cannot be used here)
+static void go_drop(char *cmd) {
+    int k;
+    k = 0;
+    while (k < n_start && !(start_items[k].kind == GO_CMD && ui_eq(start_items[k].cmd, cmd))) ++k;
+    if (k >= n_start) return;
+    while (k + 1 < n_start) { memcpy((char *)&start_items[k], (char *)&start_items[k + 1], sizeof(struct go_item)); ++k; }
+    --n_start;
+}
 static struct go_item *menu_items(int m) { return m ? &game_items[menu_first[m]] : start_items; }
 static int menu_count(int m) { return m ? menu_n[m] : n_start; }
 
@@ -7347,17 +9868,19 @@ static void games_load() {
     while (k > 0) { --k; menu_first[game_items[k].menu] = k; ++menu_n[game_items[k].menu]; }
 }
 
-// Games is in the menu only where there is one to list
+// Games is in the menu only where there is one to list, and Machines
+// only on c4pc's hypervisor. A row moves whole: its command came with it
+// (the 64-bit desktop, with no games, had Shut Down rebooting and Restart
+// doing nothing, 2026-11-24)
 static void start_games() {
     int k, n;
     games_load();
     k = 0;
     n = 0;
     while (k < n_start) {
-        if (!start_items[k].opens || menu_n[start_items[k].opens]) {
-            start_items[n].label = start_items[k].label;
-            start_items[n].kind = start_items[k].kind;
-            start_items[n].opens = start_items[k].opens;
+        if ((!start_items[k].opens || menu_n[start_items[k].opens]) &&
+            (start_items[k].kind != K_VMS || (__c4_info() & C4I_HV_BIT))) {
+            if (n != k) memcpy((char *)&start_items[n], (char *)&start_items[k], sizeof(struct go_item));
             ++n;
         }
         ++k;
@@ -7537,7 +10060,11 @@ static void start_pick(struct go_item *it) {
     if (it->kind > 0) launch(it->kind);
     else if (it->kind == GO_RUN) inputbox(0, "Run", "Program to run:", "", A_RUN);
     else if (it->kind == GO_OFF) running = 0;
-    else if (it->kind == GO_CMD) run_command(it->cmd);
+    else if (it->kind == GO_CMD) {
+        // with the hypervisor's machines running, they shut down first (machines.c)
+        if ((ui_eq(it->cmd, "shutdown") || ui_eq(it->cmd, "reboot")) && machines_before_power(it->cmd)) return;
+        run_command(it->cmd);
+    }
 }
 
 // A press: as a move first (a touch has none before it), then a row that
@@ -7557,6 +10084,96 @@ static void go_press(int x, int y) {
     if (it) start_pick(it);
 }
 
+// ---- Alt+Tab: the windows, and the games it put in the background ------------------
+//
+// A game on the whole display goes to the background with Alt+Tab (the
+// kernel parks it: include/display.h) and the desktop is back; its button
+// on the taskbar, after the windows', brings it back, as Alt+Tab here does.
+// Held Alt, each Tab steps on (Shift+Tab back) through the window in
+// front, the parked games, the last parked first, and the other windows
+// from the top down; a box in the middle names the one stepped to, and
+// letting Alt go brings it to the front -- a window raised, a game given
+// the display (DISP_RESUME). So one Alt+Tab is the way back to where you
+// were. Esc lets it be.
+enum { AT_MAX = 24, KEY_ALT = 18, AT_W = 360, AT_H = 64 };
+static int at_on, at_sel, at_n;
+static int at_ids[AT_MAX];         // a window's number, or minus a parked game's task id
+static int resume_id;              // a game to give the display to, at the loop's next turn
+static int tinfo[TASKINFO_WORDS];
+
+static int n_parked() { int k; k = 0; while (udisplay(DISP_PARKED, k)) ++k; return k; }
+
+// a task's name, from utaskinfo
+static char *task_name(int id) {
+    int i;
+    i = 0;
+    while (utaskinfo(i, tinfo)) { if (tinfo[0] == id) return (char *)(tinfo + 8); ++i; }
+    return "game";
+}
+static int at_has(int id) {
+    int k;
+    k = 0;
+    while (k < at_n) { if (at_ids[k] == id) return 1; ++k; }
+    return 0;
+}
+static void at_add(int id) { if (at_n < AT_MAX && !at_has(id)) { at_ids[at_n] = id; ++at_n; } }
+static void at_build() {
+    struct win *w, *f;
+    int k, id;
+    at_n = 0;
+    f = win_get(wk_focus());
+    if (f && f->used && !f->dialog) at_add(f->id);
+    k = 0;
+    while ((id = udisplay(DISP_PARKED, k))) { at_add(0 - id); ++k; }
+    w = f ? f->below : 0;
+    while (w) { if (w->used && !w->dialog) at_add(w->id); w = w->below; }
+    w = win_first();
+    while (w) { if (w->used && !w->dialog) at_add(w->id); w = w->next; }
+}
+// the one stepped to, to the front
+static void at_pick() {
+    int v;
+    at_on = 0;
+    v = at_sel < at_n ? at_ids[at_sel] : 0;
+    if (v > 0 && wk_alive(v)) wk_raise(v);
+    else if (v < 0) resume_id = 0 - v;
+    wk_redraw_all();
+}
+// its keys: 1 taken
+static int at_key(int down, int code, int mods) {
+    if (down && code == KEY_TAB && (mods & M_ALT) && !(mods & M_CTRL)) {
+        if (!at_on) { at_build(); at_on = 1; at_sel = 0; }
+        if (at_n) at_sel = (at_sel + ((mods & M_SHIFT) ? at_n - 1 : 1)) % at_n;
+        wk_redraw_all();
+        return 1;
+    }
+    if (!at_on) return 0;
+    if (!down && code == KEY_ALT) { at_pick(); return 1; }
+    if (down && code == KEY_ESC) { at_on = 0; wk_redraw_all(); }
+    return 1;
+}
+// its box, over everything
+static void draw_alttab() {
+    int x, y, v, kind;
+    char *name;
+    struct win *w;
+    if (!at_on || !at_n) return;
+    x = (wk.sw - AT_W) / 2; y = (wk.sh - AT_H) / 2;
+    gui_rect(x, y, AT_W, AT_H, C_FACE);
+    d_bevel(x, y, AT_W, AT_H, B_RAISED);
+    v = at_ids[at_sel];
+    kind = ICON_TASKS; name = "";
+    if (v > 0 && (w = win_get(v))) { kind = w->kind; name = w->title; }
+    else if (v < 0) name = task_name(0 - v);
+    d_icon(kind, x + 14, y + 14);
+    d_text(x + 40, y + 14, C_DARK, F_BOLD, name);
+    ui_num(tbuf, at_sel + 1);
+    ui_cat(tbuf, " of ");
+    ui_num(tbuf + ui_len(tbuf), at_n);
+    ui_cat(tbuf, v < 0 ? ": in the background" : ": a window");
+    d_text(x + 40, y + 36, C_SHADOW, F_SANS, tbuf);
+}
+
 // ---- the taskbar ----------------------------------------------------------------------
 
 static int n_buttons() {
@@ -7564,6 +10181,7 @@ static int n_buttons() {
     int n;
     n = 0; w = win_first();
     while (w) { if (w->used && !w->dialog) ++n; w = w->next; }
+    n = n + n_parked();
     return n;
 }
 static int button_w() { int n, w; n = n_buttons(); if (!n) return 150; w = (wk.sw - 64 - 178) / n - 4; return w > 150 ? 150 : w; }
@@ -7679,6 +10297,18 @@ static void draw_taskbar() {
         }
         w = w->next;
     }
+    // the parked games: a button each, its task's name
+    i = 0;
+    while ((f = udisplay(DISP_PARKED, i))) {
+        bx = 64 + k * (bw + 4);
+        gui_rect(bx, ty + 4, bw, 22, C_FACE);
+        if (ui_style != S_FLAT) d_bevel(bx, ty + 4, bw, 22, B_RAISED);
+        d_icon(ICON_TASKS, bx + 4, ty + 7);
+        wk_clip_screen(bx + 22, ty + 4, bw - 26, 22);
+        d_text(bx + 24, ty + 9, C_SHADOW, F_SANS, task_name(f));
+        wk_noclip();
+        ++k; ++i;
+    }
     gui_rect(cpu_x(), ty + 4, CPU_W, 22, C_FACE);
     if (ui_style != S_FLAT) d_bevel(cpu_x(), ty + 4, CPU_W, 22, B_SUNKEN);
     gui_rect(cpu_x() + 5, ty + 8, 8, 14, 0x000000);
@@ -7707,6 +10337,7 @@ static void front() {
     if (wk_in_damage(0, wk.sh - TASK_H, wk.sw, TASK_H)) draw_taskbar();
     if (go_depth) draw_start();
     if (vol_open) draw_volume();
+    draw_alttab();
 }
 
 static int popup() { return go_depth || vol_open; }
@@ -7714,7 +10345,7 @@ static int popup() { return go_depth || vol_open; }
 // ---- input the shell takes before the windows, and where there are none ----
 
 static int mouse_front(int ev, int x, int y, int b) {
-    int k, bw, ty;
+    int k, bw, ty, n, id;
     struct win *w;
     ty = wk.sh - TASK_H;
     if (vol_open) {
@@ -7760,6 +10391,12 @@ static int mouse_front(int ev, int x, int y, int b) {
         }
         w = w->next;
     }
+    // a parked game's: the display its again
+    n = 0;
+    while ((id = udisplay(DISP_PARKED, n))) {
+        if (ui_hit(x, y, 64 + k * (bw + 4), ty + 4, bw, 22)) { resume_id = id; return 1; }
+        ++k; ++n;
+    }
     return 1;
 }
 
@@ -7770,21 +10407,27 @@ static void mouse_desk(int ev, int x, int y, int b) {
     t = now_ms();
     k = 0 - 1;
     i = 0;
-    while (i < N_ICONS) { if (ui_hit(x, y, 14, 12 + i * 72, 56, 64)) k = i; ++i; }
+    while (i < n_icons) { if (ui_hit(x, y, 14, 12 + i * 72, 56, 64)) k = i; ++i; }
     if (k >= 0 && k == icon_k && t - icon_t < 500) {
-        if (icon_kinds[k] == 0) files_open("/"); else launch(icon_kinds[k]);
+        if (icon_kinds[k] == 0) files_open("/");
+        else if (icon_kinds[k] == K_INSTALL) run_command("install");   // in a Terminal: it asks first
+        else launch(icon_kinds[k]);
         icon_k = 0 - 1;
     } else { icon_k = k; icon_t = t; }
 }
 
 static int key(int down, int code, int ch, int mods) {
     icon_k = 0 - 1;
+    if (at_key(down, code, mods)) return 1;
     // Ctrl+Shift+Esc: System Monitor, from anywhere
     if (code == KEY_ESC && (mods & M_CTRL) && (mods & M_SHIFT)) { tasks_open(); return 1; }
     if (go_depth && code == KEY_ESC) { go_depth = 0; wk_redraw_all(); return 1; }
     if (vol_open && code == KEY_ESC) { vol_close(); return 1; }
     return 0;
 }
+
+// a key let go: Alt, ending an Alt+Tab
+static int keyup(int code, int ch, int mods) { return at_key(0, code, mods); }
 
 static int pointer(int x, int y) { return go_depth || vol_open || y >= wk.sh - TASK_H ? PTR_ARROW : 0 - 1; }
 
@@ -7802,7 +10445,8 @@ static void resized() {
 
 static struct wk_shell shell = {
     .desktop = desktop, .front = front, .popup = popup, .mouse_front = mouse_front,
-    .mouse_desk = mouse_desk, .key = key, .pointer = pointer, .answer = answer, .resized = resized
+    .mouse_desk = mouse_desk, .key = key, .pointer = pointer, .answer = answer, .resized = resized,
+    .keyup = keyup
 };
 
 // ---- starting and stopping ------------------------------------------------------------
@@ -7827,12 +10471,28 @@ static void shutdown_screen() {
 }
 
 // The ring's command half takes the largest frame the desktop sends, one
-// of the picture's tiles (wall.c): 128x96 at 1024x768, 48 KB. A frame
-// longer than half of it is placed only when the ring's head happens to
-// allow (gui_frame), so the half is 128 KB.
+// of the picture's tiles (wall.c): an eighth of the screen each way, 128x96
+// at 1024x768, 48 KB. A frame longer than half of it is placed only when
+// the ring's head happens to allow (gui_frame), so the half is 128 KB --
+// or, where the screen has larger modes (c4pc: 1920x1200's tile is 144 KB,
+// 2560x1600's 250 KB), twice the largest one's tile, and some (ring_size).
 // GUI_M_REL: the mouse's motion while it is locked to the display, which
 // only a canvas that asked for it (window.h's L) has it be (term.c)
 enum { RING = 262144, EVENTS = GUI_M_MOVE | GUI_M_BUTTONS | GUI_M_KEYS | GUI_M_WHEEL | GUI_M_WINDOW | GUI_M_REL };
+static int ring;                   // the display's ring, in bytes (ring_size)
+// its command half, in words: what one frame -- a picture's tile -- may take (wall.c)
+int desk_ring_words() { return ring / 2 / sizeof(int) - 3; }
+static int ring_size() {
+    int i, t, n;
+    n = RING;
+    i = 0;
+    while (i < n_sizes) {
+        t = 2 * ((size_w[i] + 7) / 8) * ((size_h[i] + 7) / 8) * sizeof(int) + 65536;
+        if (t > n) n = (t + 4095) & ~4095;
+        ++i;
+    }
+    return n;
+}
 
 // The display lets the mouse go, and the kit draws its pointer again
 void desk_unlock() { gui_cursor(GUI_PTR_ARROW); wk_repoint(); }
@@ -7853,17 +10513,30 @@ int main(int argc, char **argv) {
     // the display, from the kernel, giving way to a game that asks for it
     // (include/display.h, and "aside" below)
     if (!udisplay_take(DISP_YIELDS)) { printf("desktop: a program has the display\n"); return 1; }
-    if (!(region = ualloc(RING))) { printf("desktop: no memory for the display's ring\n"); udisplay_give(); return 1; }
     theme_init();
+    sizes_init();                      // the screen's modes, where it has them
+    ring = ring_size();
+    if (!(region = ualloc(ring))) { printf("desktop: no memory for the display's ring\n"); udisplay_give(); return 1; }
+    vmw_clip_init();                   // the host's clipboard, under VMware
     theme_apply();                     // the default scheme, unless the file names one
     theme_load();
     // at the size Settings chose: 800x600 unless the file names another
-    if (!gui_attach(region, RING, size_w[cur_size], size_h[cur_size])) { printf("desktop: the display refused the ring\n"); udisplay_give(); return 1; }
+    if (!gui_attach(region, ring, size_w[cur_size], size_h[cur_size])) { printf("desktop: the display refused the ring\n"); udisplay_give(); return 1; }
     // GUI_M_WINDOW too: a resize or a focus change from the page means the
     // canvas may have been cleared, and the scene is drawn again
     gui_events(EVENTS);
+    mode_apply();
     volume_apply();
     n_start = sizeof(start_items) / sizeof(start_items[0]);
+    // Machines on the desktop where the hypervisor is; Install C4IX, on the
+    // desktop and in Go, only booted from c4pc's disc; Upgrade C4IX, in Go,
+    // only where hd0 has a partition 1 to upgrade too
+    n_icons = N_ICONS - 2;
+    if (__c4_info() & C4I_HV_BIT) ++n_icons;
+    else { icon_labels[N_ICONS - 2] = icon_labels[N_ICONS - 1]; icon_kinds[N_ICONS - 2] = icon_kinds[N_ICONS - 1]; }
+    if (installable()) ++n_icons;
+    else go_drop("install");
+    if (!upgradable()) go_drop("install -u");
     start_games();
     // the kit's Notepad, as this desktop has always called it
     notepad_name = "Text Editor";
@@ -7876,11 +10549,13 @@ int main(int argc, char **argv) {
     notepad_cfg = "/etc/notepad.cfg";
     umkdir("/etc");
     wk_init(&shell);
-    wall_load("/usr/share/splash/c4ix.c4p.gz");
+    wall_pick();                       // the picture for this desktop and screen (wall.c)
     icon_k = 0 - 1;
-    printf("desktop: running on the display. Go > Power Off to come back here.\n");
+    printf("desktop: running on the display. Go > Exit Desktop to come back here.\n");
 
     term_open(0);
+    // the hypervisor's control C4IX: its System Monitor and Machines, at once
+    if (__c4_info() & C4I_HV_BIT) { launch(K_TASKS); machines_open(); }
     running = 1; wk_redraw_all();
     clock_min = 0 - 1; last_tick = 0; last_draw = 0;
     start_ms = now_ms(); second_draw = 0;
@@ -7893,6 +10568,9 @@ int main(int argc, char **argv) {
         // the terminals' pipes, so their programs run on, but drawing
         // nothing and reading no events, which go to the game. Then the
         // display again, at the desktop's size, and the whole scene drawn on it.
+        // A game Alt+Tab put in the background, asked for (its button, Alt+Tab
+        // here): it has the display again, and the desktop stands aside as below
+        if (!aside && resume_id) { k = resume_id; resume_id = 0; at_on = 0; if (udisplay(DISP_RESUME, k)) aside = 1; }
         if (!aside && udisplay(DISP_STATE, 0) == 1 && udisplay(DISP_YIELD, 0)) aside = 1;
         if (aside) {
             if (udisplay(DISP_STATE, 0) == 2) {
@@ -7901,7 +10579,7 @@ int main(int argc, char **argv) {
                 continue;
             }
             aside = 0;
-            gui_attach(region, RING, wk.sw, wk.sh);
+            gui_attach(region, ring, wk.sw, wk.sh);
             gui_events(EVENTS);
             gui_cursor(saver_active() ? GUI_PTR_NONE : GUI_PTR_ARROW);
             wk_repoint();
@@ -8385,7 +11063,7 @@ static void draw_procs(struct tasks *t, int ox, int oy, int cw, int ch) {
 // NT's gauge: green bars on black, lit from the bottom up to the usage.
 static void gauge(int x, int y, int w, int h, int pct) {
     int k, n, lit, by;
-    d_rect(x, y, w, h, C_DARK);
+    d_rect(x, y, w, h, 0x000000);
     n = (h - 22) / 3;
     lit = (n * pct + 50) / 100;
     k = 0;
@@ -8402,7 +11080,7 @@ static void gauge(int x, int y, int w, int h, int pct) {
 // a minute of percentages, newest at the right: CPU use, or memory's
 static void graph(int *hist, int nhist, int x, int y, int w, int h) {
     int k, gx, px, py, qx, qy;
-    d_rect(x, y, w, h, C_DARK);
+    d_rect(x, y, w, h, 0x000000);
     k = 1;
     while (k < 5) { d_rect(x, y + (h * k) / 5, w, 1, 0x006000); ++k; }
     gx = (nhist * 12) % 12;
@@ -8426,7 +11104,7 @@ static void memory(struct tasks *t, int x, int y, int w, int h) {
     int fill;
     ui_group(x, y, w, h, "Memory");
     if (t->heap <= 0) { d_text(x + 12, y + 20, C_DARK, F_SANS, "not known on this host"); return; }
-    d_rect(x + 12, y + 20, w - 24, 12, C_DARK);
+    d_rect(x + 12, y + 20, w - 24, 12, 0x000000);
     fill = (int)(((long long)(w - 26) * t->heapused) / t->heap);
     d_rect(x + 13, y + 21, fill, 10, C_GREEN);
     d_text(x + 12, y + 40, C_DARK, F_SANS, "In use (MB)");
@@ -8453,6 +11131,15 @@ static void figure(int x, int y, int w, char *label, int v) {
 static void swapbox(struct tasks *t, int x, int y, int w, int h) {
     int used, fill;
     ui_group(x, y, w, h, "Swap");
+    if (t->swap <= 0 && (__c4_info() & 0x80000)) {
+        // the MMU on, and no disk for swap: c4pc's install -s, or a
+        // hypervisor guest's swap image (vm mkswap)
+        d_text(x + 12, y + 20, C_DARK, F_SANS, "No swap: this machine");
+        d_text(x + 12, y + 36, C_DARK, F_SANS, "has no swap disk.");
+        d_text(x + 12, y + 56, C_DARK, F_SANS, "(install -s; a VM's:");
+        d_text(x + 12, y + 72, C_DARK, F_SANS, "vm mkswap NAME MB)");
+        return;
+    }
     if (t->swap <= 0) {
         d_text(x + 12, y + 20, C_DARK, F_SANS, "Enable MMU in");
         d_text(x + 12, y + 36, C_DARK, F_SANS, "Configuration for swap.");
@@ -8461,7 +11148,7 @@ static void swapbox(struct tasks *t, int x, int y, int w, int h) {
         return;
     }
     used = t->swap - t->swapfree;
-    d_rect(x + 12, y + 20, w - 24, 12, C_DARK);
+    d_rect(x + 12, y + 20, w - 24, 12, 0x000000);
     fill = (int)(((long long)(w - 26) * used) / t->swap);
     d_rect(x + 13, y + 21, fill, 10, C_GREEN);
     d_text(x + 12, y + 40, C_DARK, F_SANS, "On swap (MB)");
@@ -9409,7 +12096,7 @@ void term_draw(struct win *w, int ox, int oy, int cw, int ch, int focused) {
     t = T(w);
     // only the canvas being drawn again (a frame): it covers all of that
     if (t->gfx && d_damage_within(ox + 2, oy + 2, t->gw, t->gh)) { gfx_draw(t, ox + 2, oy + 2); return; }
-    d_rect(ox, oy, cw, ch, C_DARK);
+    d_rect(ox, oy, cw, ch, 0x000000);
     if (t->gfx) { d_bevel(ox, oy, t->gw + 4, t->gh + 4, B_SUNKEN); gfx_draw(t, ox + 2, oy + 2); return; }
     d_bevel(ox, oy, TG_W, TG_H, B_SUNKEN);
     if (t->g) tg_draw(t->g, ox + 2, oy + 2, focused && !t->ended);
@@ -9454,6 +12141,8 @@ static struct tool tools[N_KINDS] = {
     [K_EDIT]     = { .draw = edit_draw, .mouse = edit_mouse, .key = edit_key, .command = edit_command,
                      .answer = edit_answer, .tick = edit_tick, .close = edit_close, .pointer = edit_pointer },
     [K_SETTINGS] = { .draw = settings_draw, .mouse = settings_mouse, .key = settings_key },
+    [K_VMS]      = { .draw = machines_draw, .mouse = machines_mouse, .key = machines_key,
+                     .command = machines_command, .answer = machines_answer, .second = machines_tick },
     [K_ABOUT]    = { .draw = about_draw }
 };
 static struct wk_class classes[N_KINDS];
@@ -9657,16 +12346,30 @@ void launch(int kind) {
     else if (kind == K_CLOCK) clock_open();
     else if (kind == K_SETTINGS) settings_open();
     else if (kind == K_ABOUT) about_open();
+    else if (kind == K_VMS) machines_open();
 }
 // wall.c -- the desktop's picture. docs/c4ix-desktop.md.
 //
-// The boot logo (/usr/share/splash/c4ix.c4p.gz, what splash shows),
-// stretched over the whole desktop. It goes to the display once (and
-// again when the screen changes size), as WALL_TX x WALL_TY tiles the
-// display keeps (d_imgdef: each tile has
-// to fit the command ring), and every redraw of the desktop's
-// background draws the tiles it needs (d_image), clipped to the
-// damage as everything else is. Settings turns it off and on
+// The boot logo (/usr/share/splash/c4ix.c4p.gz, what splash shows; on a
+// wide screen, 16:9 or so, c4ix-wide.c4p.gz; the C4PC hypervisor's control
+// C4IX's own, hv.c4p.gz and hv-wide.c4p.gz: wall_pick chooses, and
+// chooses again when the screen's shape changes -- the one place that
+// does, for SVGA II's wide modes),
+// over the whole desktop at its own shape: scaled until it covers the
+// screen, what is past an edge cut evenly from both sides (a screen of
+// another shape than the picture's 4:3 no longer stretches it), its tiles
+// rounded up so that the last column and row reach the screen's edge. It goes to the display once (and
+// again when the screen changes size), as tiles the display keeps
+// (GUI_IMGDEF), and every redraw of the desktop's background draws the
+// tiles it needs (d_image), clipped to the damage as everything else is.
+// A tile has to fit the display's command ring, and is kept to half of
+// it (so that it fits wherever the ring's head is): 8 x 8 tiles, or more, smaller ones, on a large screen or with
+// 8-byte words (1280x1024's tile is 160 KB at 64 bits, more than the
+// desktop's first ring's half). A tile the ring refused was dropped, and
+// the display kept the last size's in its place -- a grid of tiles with
+// dark gaps -- until the screen's size changed again (a VMware user
+// at 1920x1080, 2026-11-24). Now one refused is sent again at the next
+// redraw, and if it is refused again, in smaller tiles. Settings turns it off and on
 // (theme_set / theme_wall, /etc/desktop.cfg).
 //
 // The image is 256 colours, gzipped: "C4P8", width, height, colours
@@ -9674,39 +12377,78 @@ void launch(int kind) {
 // (src/c4ix/art/mkc4p.py; user/splash.c reads the same).
 
 #include "desktop.h"
+#include "wkgui.h"                      // gui_frame, for a tile the ring may refuse
 #include "archive.h"
 
-enum { WALL_TX = 8, WALL_TY = 8, WALL_ID = 100 };
+// tile (tx, ty)'s image id: WALL_ID + ty * WALL_MAXN + tx (Machines'
+// thumbnails are 300 up)
+enum { WALL_N = 8, WALL_MAXN = 32, WALL_ID = 1000 };
+static int wall_n = WALL_N;              // tiles each way
+static int wall_short;                   // some tile the ring refused: send them again
 
 static int wall_ok;                      // the tiles are on the display
 static int wall_tw, wall_th;             // a tile's size on the desktop
-static int wall_tile[(WK_MAX_W / WALL_TX) * (WK_MAX_H / WALL_TY)];
+static int *wall_tile, wall_tile_n;      // a tile's pixels, as large as the screen's tiles are
+                                         // (SVGA II's modes go past WK_MAX_W: 1920x1080 overran
+                                         // a buffer of WK_MAX_W x WK_MAX_H's tiles)
 static char *wall_pix;                   // the picture, kept to stretch again
+static char *wall_d;                     // ... its inflated file, freed for another
+static int wall_wide;                    // the picture loaded is the 16:9 one
 static int wall_w, wall_h, wall_lut[256];
 
 // Give the display the tiles, stretched from the picture to the screen
 // as it is now (nearest pixel: the logo is made at 800x600, so it is 1:1
 // there). A new screen size needs nothing new from memory.
+// One tile to the display: 0 if the ring would not take it
+static int wall_def(int id, int w, int h, int *px) {
+    int *p;
+    if (!(p = gui_frame(GUI_IMGDEF, 3 + w * h))) return 0;
+    p[0] = id; p[1] = w; p[2] = h;
+    memcpy((char *)(p + 3), (char *)px, w * h * sizeof(int));
+    gui_commit();
+    return 1;
+}
+// how many tiles each way for this screen: 8, or more until one is at most
+// half of the ring
+static int wall_grid(int n) {
+    int lim;
+    lim = desk_ring_words() / 2;
+    while (n < WALL_MAXN && ((wk.sw + n - 1) / n) * ((wk.sh + n - 1) / n) + 3 > lim) n = n + 4;
+    return n < WALL_MAXN ? n : WALL_MAXN;
+}
 static void wall_tiles() {
-    int tx, ty, x, y, sx, sy;
-    wall_tw = wk.sw / WALL_TX;
-    wall_th = wk.sh / WALL_TY;
+    int tx, ty, x, y, sx, sy, dw, dh, offx, offy;
+    wall_n = wall_grid(wall_short ? wall_n + 4 : WALL_N);
+    wall_short = 0;
+    wall_tw = (wk.sw + wall_n - 1) / wall_n;
+    wall_th = (wk.sh + wall_n - 1) / wall_n;
+    // the picture's size on the screen: covering it, at its own shape
+    if (wk.sw * wall_h >= wk.sh * wall_w) { dw = wk.sw; dh = wall_h * wk.sw / wall_w; }
+    else { dh = wk.sh; dw = wall_w * wk.sh / wall_h; }
+    offx = (dw - wk.sw) / 2; offy = (dh - wk.sh) / 2;
+    if (wall_tw * wall_th > wall_tile_n) {
+        if (wall_tile) free(wall_tile);
+        if (!(wall_tile = (int *)malloc(wall_tw * wall_th * sizeof(int)))) { wall_tile_n = 0; wall_ok = 0; return; }
+        wall_tile_n = wall_tw * wall_th;
+    }
     ty = 0;
-    while (ty < WALL_TY) {
+    while (ty < wall_n) {
         tx = 0;
-        while (tx < WALL_TX) {
+        while (tx < wall_n) {
             y = 0;
             while (y < wall_th) {
-                sy = (ty * wall_th + y) * wall_h / wk.sh;
+                sy = (ty * wall_th + y + offy) * wall_h / dh;
+                if (sy >= wall_h) sy = wall_h - 1;
                 x = 0;
                 while (x < wall_tw) {
-                    sx = (tx * wall_tw + x) * wall_w / wk.sw;
+                    sx = (tx * wall_tw + x + offx) * wall_w / dw;
+                    if (sx >= wall_w) sx = wall_w - 1;
                     wall_tile[y * wall_tw + x] = wall_lut[wall_pix[sy * wall_w + sx] & 255];
                     ++x;
                 }
                 ++y;
             }
-            d_imgdef(WALL_ID + ty * WALL_TX + tx, wall_tw, wall_th, wall_tile);
+            if (!wall_def(WALL_ID + ty * WALL_MAXN + tx, wall_tw, wall_th, wall_tile)) wall_short = 1;
             ++tx;
         }
         ++ty;
@@ -9718,7 +12460,6 @@ static void wall_tiles() {
 int wall_load(char *path) {
     char *gz, *d;
     int glen, dlen, w, h, n, i;
-    if (wall_ok) return 1;
     if (!(gz = arc_readfile(path, &glen))) return 0;
     i = arc_gunzip(gz, glen, &d, &dlen);
     free(gz);
@@ -9733,6 +12474,8 @@ int wall_load(char *path) {
         wall_lut[i] = ((d[10 + 3 * i] & 255) << 16) | ((d[11 + 3 * i] & 255) << 8) | (d[12 + 3 * i] & 255);
         ++i;
     }
+    if (wall_d) free(wall_d);
+    wall_d = d;
     wall_pix = d + 10 + 3 * n;
     wall_w = w; wall_h = h;
     wall_tiles();
@@ -9740,20 +12483,45 @@ int wall_load(char *path) {
     return 1;
 }
 
-// The screen changed size: the tiles again, at the new one.
+// is the screen wide: 16:9 or near it (16:10 counts), not 4:3 or 5:4
+static int wall_screen_wide() { return wk.sw * 100 >= wk.sh * 155; }
+// The picture for this desktop and this screen's shape, loaded: the
+// hypervisor's control C4IX's own or C4IX's, 16:9 on a wide screen (the
+// 4:3 one where there is no 16:9). 1 if one is
+int wall_pick() {
+    char path[64];
+    int hv;
+    hv = (__c4_info() & C4I_HV_BIT) != 0;
+    ui_cpy(path, "/usr/share/splash/"); ui_cat(path, hv ? "hv" : "c4ix");
+    if (wall_screen_wide()) {
+        ui_cat(path, "-wide.c4p.gz");
+        if (wall_load(path)) { wall_wide = 1; return 1; }
+        ui_cpy(path, "/usr/share/splash/"); ui_cat(path, hv ? "hv" : "c4ix");
+    }
+    ui_cat(path, ".c4p.gz");
+    if (wall_load(path)) { wall_wide = 0; return 1; }
+    // the control C4IX's own missing (an older disk): C4IX's
+    return hv && wall_load("/usr/share/splash/c4ix.c4p.gz");
+}
+
+// The screen changed size: the tiles again, at the new one -- or the
+// other picture, where the screen's shape went from 4:3 to wide or back.
 void wall_resize() {
-    if (wall_ok && (wall_tw != wk.sw / WALL_TX || wall_th != wk.sh / WALL_TY)) wall_tiles();
+    if (wall_ok && wall_wide != wall_screen_wide()) { wall_pick(); return; }
+    if (wall_ok && (wall_n != wall_grid(WALL_N) || wall_tw != (wk.sw + wall_n - 1) / wall_n || wall_th != (wk.sh + wall_n - 1) / wall_n)) wall_tiles();
 }
 
 // The picture over X, Y, W, H, or 0 if there is none to draw.
 int wall_draw(int x, int y, int w, int h) {
     int tx, ty;
     if (!wall_ok || !theme_wall()) return 0;
+    // tiles the ring refused last time: again, before they are drawn
+    if (wall_short && wall_n < WALL_MAXN) wall_tiles();
     ty = y / wall_th;
-    while (ty < WALL_TY && ty * wall_th < y + h) {
+    while (ty < wall_n && ty * wall_th < y + h) {
         tx = x / wall_tw;
-        while (tx < WALL_TX && tx * wall_tw < x + w) {
-            d_image(WALL_ID + ty * WALL_TX + tx, tx * wall_tw, ty * wall_th);
+        while (tx < wall_n && tx * wall_tw < x + w) {
+            d_image(WALL_ID + ty * WALL_MAXN + tx, tx * wall_tw, ty * wall_th);
             ++tx;
         }
         ++ty;
@@ -10814,24 +13582,29 @@ struct wk_env wk;
 
 // ---- colour schemes ----------------------------------------------------------
 //
-// Nine colours each: desktop, face, light and shadow edges, the active
-// and inactive title bars (each a gradient's two ends), and the
-// selection, which is the active title's first colour.
-enum { N_SCHEMES = 9, S_COLS = 8 };
+// Ten colours each: desktop, face, light and shadow edges, the active
+// and inactive title bars (each a gradient's two ends), text, and what
+// text is written on; the selection is the active title's first colour.
+// Hypervisor's is dark (the user: "I dislike the bright colours ... they're
+// hard on my eyes"): charcoal faces, light text, amber title and selection,
+// to go with the control C4IX's Kiln picture.
+enum { N_SCHEMES = 10, S_COLS = 10 };
 static char *scheme_names[N_SCHEMES] = {
     "Classic Teal", "Granite", "Drizzle", "Sandstone", "Blush", "Pine", "Lavender", "Thunder",
-    "Modern"                          // the flat look's own: cool greys, slate title bars
+    "Modern",                         // the flat look's own: cool greys, slate title bars
+    "Hypervisor"                      // the C4PC hypervisor's control C4IX: dark slate, amber
 };
 static int schemes[N_SCHEMES * S_COLS] = {
-    0x008080, 0xc0c0c0, 0xffffff, 0x808080, 0x000080, 0x1084d0, 0x808080, 0xb4b4b4,
-    0x3a4e62, 0xb8c4cc, 0xeef3f6, 0x687884, 0x384c60, 0x7890a8, 0x808c98, 0xb0bcc8,
-    0x48586c, 0xb4bcc4, 0xeef2f6, 0x707880, 0x4c5c7c, 0x8898b8, 0x80888c, 0xb0b8c0,
-    0xa08060, 0xd5ccbb, 0xf5f0e8, 0xa29275, 0x008080, 0x40b0b0, 0xa29275, 0xc8bca8,
-    0x804050, 0xcfafb7, 0xf3e4e8, 0x9f6070, 0x9f6070, 0xd090a0, 0xa08890, 0xc8b0b8,
-    0x285040, 0xa2c8a9, 0xe2f2e6, 0x5e9a6a, 0x184830, 0x408048, 0x6a8a70, 0x9ab8a0,
-    0x504878, 0xaea8d9, 0xeae6f8, 0x6c64a8, 0x504888, 0x8880c8, 0x8880a0, 0xb4b0d0,
-    0x202830, 0xa8a8a8, 0xe8e8e8, 0x606060, 0x303848, 0x607088, 0x707070, 0x989898,
-    0x2e3440, 0xeceff4, 0xffffff, 0xa0a8b4, 0x3b4252, 0x3b4252, 0xd8dee9, 0xd8dee9
+    0x008080, 0xc0c0c0, 0xffffff, 0x808080, 0x000080, 0x1084d0, 0x808080, 0xb4b4b4, 0x000000, 0xffffff,
+    0x3a4e62, 0xb8c4cc, 0xeef3f6, 0x687884, 0x384c60, 0x7890a8, 0x808c98, 0xb0bcc8, 0x000000, 0xffffff,
+    0x48586c, 0xb4bcc4, 0xeef2f6, 0x707880, 0x4c5c7c, 0x8898b8, 0x80888c, 0xb0b8c0, 0x000000, 0xffffff,
+    0xa08060, 0xd5ccbb, 0xf5f0e8, 0xa29275, 0x008080, 0x40b0b0, 0xa29275, 0xc8bca8, 0x000000, 0xffffff,
+    0x804050, 0xcfafb7, 0xf3e4e8, 0x9f6070, 0x9f6070, 0xd090a0, 0xa08890, 0xc8b0b8, 0x000000, 0xffffff,
+    0x285040, 0xa2c8a9, 0xe2f2e6, 0x5e9a6a, 0x184830, 0x408048, 0x6a8a70, 0x9ab8a0, 0x000000, 0xffffff,
+    0x504878, 0xaea8d9, 0xeae6f8, 0x6c64a8, 0x504888, 0x8880c8, 0x8880a0, 0xb4b0d0, 0x000000, 0xffffff,
+    0x202830, 0xa8a8a8, 0xe8e8e8, 0x606060, 0x303848, 0x607088, 0x707070, 0x989898, 0x000000, 0xffffff,
+    0x2e3440, 0xeceff4, 0xffffff, 0xa0a8b4, 0x3b4252, 0x3b4252, 0xd8dee9, 0xd8dee9, 0x000000, 0xffffff,
+    0x1c1d20, 0x2b2c30, 0x45474d, 0x121315, 0xc07a1e, 0x8a4f10, 0x3a3b40, 0x2e2f33, 0xdcd6cc, 0x1f2023
 };
 
 int wk_scheme_count() { return N_SCHEMES; }
@@ -10843,6 +13616,7 @@ void wk_scheme_use(int i, int desk) {
     wk.desk = desk >= 0 ? desk : t[0];
     wk.face = t[1]; wk.light = t[2]; wk.shadow = t[3];
     wk.title = t[4]; wk.title2 = t[5]; wk.ititle = t[6]; wk.ititle2 = t[7]; wk.sel = t[4];
+    wk.text = t[8]; wk.field = t[9];
     wk_full = 1;
 }
 
@@ -11008,21 +13782,21 @@ void d_bevel(int x, int y, int w, int h, int style) {
 void d_icon(int kind, int x, int y) {
     x = x + ox; y = y + oy;
     if (kind == ICON_TERM) {
-        gui_rect(x, y + 1, 16, 13, C_DARK); gui_recto(x, y + 1, 16, 13, C_SHADOW);
+        gui_rect(x, y + 1, 16, 13, 0x000000); gui_recto(x, y + 1, 16, 13, C_SHADOW);
         gui_text2(x + 2, y + 3, 0xc0c0c0, 8, F_MONO, 0, ">_", 2);
     } else if (kind == ICON_FILES) {
         gui_rect(x, y + 3, 7, 3, 0xc8a000); gui_rect(x, y + 5, 16, 10, 0xffd84a);
         gui_recto(x, y + 5, 16, 10, 0x806000);
     } else if (kind == ICON_TASKS) {
-        gui_rect(x, y + 1, 16, 12, C_DARK); gui_recto(x, y + 1, 16, 12, C_SHADOW);
+        gui_rect(x, y + 1, 16, 12, 0x000000); gui_recto(x, y + 1, 16, 12, C_SHADOW);
         gui_line(x + 2, y + 10, x + 6, y + 5, C_GREEN); gui_line(x + 6, y + 5, x + 9, y + 8, C_GREEN);
         gui_line(x + 9, y + 8, x + 14, y + 3, C_GREEN); gui_rect(x + 5, y + 13, 6, 2, C_SHADOW);
     } else if (kind == ICON_EDIT) {
-        gui_rect(x + 1, y, 14, 16, C_WHITE); gui_recto(x + 1, y, 14, 16, C_SHADOW);
+        gui_rect(x + 1, y, 14, 16, 0xffffff); gui_recto(x + 1, y, 14, 16, C_SHADOW);
         gui_text2(x + 2, y + 3, 0x008000, 8, F_MONO, 0, "{}", 2);
         gui_rect(x + 3, y + 12, 10, 1, 0x4060c0);
     } else if (kind == ICON_NOTE) {
-        gui_rect(x + 2, y, 12, 16, C_WHITE); gui_recto(x + 2, y, 12, 16, C_SHADOW);
+        gui_rect(x + 2, y, 12, 16, 0xffffff); gui_recto(x + 2, y, 12, 16, C_SHADOW);
         gui_rect(x + 4, y + 4, 8, 1, 0x4060c0); gui_rect(x + 4, y + 7, 8, 1, 0x4060c0);
         gui_rect(x + 4, y + 10, 6, 1, 0x4060c0);
     } else if (kind == ICON_SETTINGS) {
@@ -11033,15 +13807,21 @@ void d_icon(int kind, int x, int y) {
         gui_disc(x + 8, y + 8, 6, 0x909090);
         gui_disc(x + 8, y + 8, 2, C_FACE);
     } else if (kind == ICON_CALC) {
-        gui_rect(x + 2, y, 12, 16, 0xa0a0a0); gui_recto(x + 2, y, 12, 16, C_DARK);
+        gui_rect(x + 2, y, 12, 16, 0xa0a0a0); gui_recto(x + 2, y, 12, 16, 0x000000);
         gui_rect(x + 4, y + 2, 8, 4, 0xd0ffd0);
-        gui_rect(x + 4, y + 8, 3, 2, C_DARK); gui_rect(x + 9, y + 8, 3, 2, C_DARK);
-        gui_rect(x + 4, y + 12, 3, 2, C_DARK); gui_rect(x + 9, y + 12, 3, 2, 0xc02020);
+        gui_rect(x + 4, y + 8, 3, 2, 0x000000); gui_rect(x + 9, y + 8, 3, 2, 0x000000);
+        gui_rect(x + 4, y + 12, 3, 2, 0x000000); gui_rect(x + 9, y + 12, 3, 2, 0xc02020);
+    } else if (kind == ICON_VMS) {
+        // a rack of three machines, each with its light
+        gui_rect(x + 1, y, 14, 16, 0x384048); gui_recto(x + 1, y, 14, 16, 0x000000);
+        gui_rect(x + 3, y + 2, 10, 3, 0x8090a0); gui_rect(x + 11, y + 3, 1, 1, C_GREEN);
+        gui_rect(x + 3, y + 7, 10, 3, 0x8090a0); gui_rect(x + 11, y + 8, 1, 1, C_GREEN);
+        gui_rect(x + 3, y + 12, 10, 3, 0x8090a0); gui_rect(x + 11, y + 13, 1, 1, 0xe0a000);
     } else if (kind == ICON_CLOCK) {
-        gui_disc(x + 8, y + 8, 7, C_DARK); gui_disc(x + 8, y + 8, 6, C_WHITE);
-        gui_line(x + 8, y + 8, x + 8, y + 4, C_DARK); gui_line(x + 8, y + 8, x + 11, y + 8, C_DARK);
+        gui_disc(x + 8, y + 8, 7, 0x000000); gui_disc(x + 8, y + 8, 6, 0xffffff);
+        gui_line(x + 8, y + 8, x + 8, y + 4, 0x000000); gui_line(x + 8, y + 8, x + 11, y + 8, 0x000000);
     } else {
-        gui_rect(x + 1, y + 1, 14, 14, C_WHITE); gui_recto(x + 1, y + 1, 14, 14, C_TITLE);
+        gui_rect(x + 1, y + 1, 14, 14, 0xffffff); gui_recto(x + 1, y + 1, 14, 14, C_TITLE);
         gui_text2(x + 6, y + 2, C_TITLE, 12, F_BOLD, 0, "i", 1);
     }
 }
@@ -11326,7 +14106,7 @@ void wk_gradient(int x, int y, int w, int h, int a, int b) {
 
 // white on a dark bar, the scheme's dark on a light one
 int wk_ink(int bg) {
-    return (((bg >> 16) & 255) + ((bg >> 8) & 255) + (bg & 255)) < 384 ? C_WHITE : 0x404850;
+    return (((bg >> 16) & 255) + ((bg >> 8) & 255) + (bg & 255)) < 384 ? 0xffffff : 0x404850;
 }
 
 enum { CAP_CLOSE = 0, CAP_MAX = 1, CAP_RESTORE = 2, CAP_MIN = 3 };
@@ -11464,7 +14244,7 @@ static void fb_folder_icon(int x, int y) {
     d_recto(x + 1, y + 5, 13, 8, 0xc8a000);
 }
 static void fb_file_icon(int x, int y) {
-    d_rect(x + 3, y + 1, 10, 14, C_WHITE);
+    d_rect(x + 3, y + 1, 10, 14, 0xffffff);
     d_recto(x + 3, y + 1, 9, 13, C_SHADOW);
     d_rect(x + 5, y + 5, 6, 1, C_SHADOW); d_rect(x + 5, y + 8, 6, 1, C_SHADOW); d_rect(x + 5, y + 11, 4, 1, C_SHADOW);
 }
@@ -13263,7 +16043,7 @@ void tg_draw(struct tgrid *t, int ox, int oy, int focused) {
             d_rect(ox + k * CW, oy + r * CH, (n - k + 1) * CW, CH, tg_pal[7]);
             g = 0;
             while (k + g <= n) { tmp[g] = run[k + g] & 255; if (tmp[g] < 32 || tmp[g] > 126) tmp[g] = ' '; ++g; }
-            d_textn(ox + k * CW, oy + r * CH + 1, C_DARK, TG_FONT, F_MONO, CW, tmp, g);
+            d_textn(ox + k * CW, oy + r * CH + 1, 0x000000, TG_FONT, F_MONO, CW, tmp, g);
         }
         ++r;
     }
@@ -13381,11 +16161,14 @@ void ui_button(int x, int y, int w, int h, char *label, int pressed, int deflt) 
     d_text(x + (w - lw) / 2 + (pressed ? 1 : 0), y + (h - 12) / 2 + (pressed ? 1 : 0), C_DARK, F_SANS, label);
 }
 
+// The flat look's thumb: the shadow colour on the light grey track; on a
+// dark scheme's track, which is the shadow colour itself, a mid grey
+static int thumb_rgb() { return C_WHITE == 0xffffff ? C_SHADOW : 0x6e7178; }
 // A vertical scroll bar: arrows at both ends, a thumb sized to what is
 // visible. Nothing to scroll draws it disabled.
 void ui_scrollbar(int x, int y, int h, int total, int visible, int top) {
     int track, th, ty;
-    d_rect(x, y, 16, h, 0xe0e0e0);
+    d_rect(x, y, 16, h, C_WHITE == 0xffffff ? 0xe0e0e0 : C_SHADOW);   // the track: light grey, or a dark scheme's shadow
     if (ui_style != S_FLAT) {
         d_rect(x, y, 16, 16, C_FACE); d_bevel(x, y, 16, 16, B_RAISED);
         d_rect(x, y + h - 16, 16, 16, C_FACE); d_bevel(x, y + h - 16, 16, 16, B_RAISED);
@@ -13399,7 +16182,7 @@ void ui_scrollbar(int x, int y, int h, int total, int visible, int top) {
     th = (track * visible) / total;
     if (th < 10) th = 10;
     ty = y + 16 + ((track - th) * top) / (total - visible);
-    if (ui_style == S_FLAT) { d_rect(x + 4, ty + 1, 8, th - 2, C_SHADOW); return; }
+    if (ui_style == S_FLAT) { d_rect(x + 4, ty + 1, 8, th - 2, thumb_rgb()); return; }
     d_rect(x, ty, 16, th, C_FACE);
     d_bevel(x, ty, 16, th, B_RAISED);
 }
@@ -13435,7 +16218,7 @@ void ui_scroll_end() { sd_on = 0; sr_on = 0; sp_on = 0; }
 // on their side. LEFT is the first column shown of TOTAL, VISIBLE at once.
 void ui_hscrollbar(int x, int y, int w, int total, int visible, int left) {
     int track, tw, tx;
-    d_rect(x, y, w, 16, 0xe0e0e0);
+    d_rect(x, y, w, 16, C_WHITE == 0xffffff ? 0xe0e0e0 : C_SHADOW);
     if (ui_style != S_FLAT) {
         d_rect(x, y, 16, 16, C_FACE); d_bevel(x, y, 16, 16, B_RAISED);
         d_rect(x + w - 16, y, 16, 16, C_FACE); d_bevel(x + w - 16, y, 16, 16, B_RAISED);
@@ -13449,7 +16232,7 @@ void ui_hscrollbar(int x, int y, int w, int total, int visible, int left) {
     tw = (track * visible) / total;
     if (tw < 10) tw = 10;
     tx = x + 16 + ((track - tw) * left) / (total - visible);
-    if (ui_style == S_FLAT) { d_rect(tx + 1, y + 4, tw - 2, 8, C_SHADOW); return; }
+    if (ui_style == S_FLAT) { d_rect(tx + 1, y + 4, tw - 2, 8, thumb_rgb()); return; }
     d_rect(tx, y, tw, 16, C_FACE);
     d_bevel(tx, y, tw, 16, B_RAISED);
 }
@@ -13669,6 +16452,100 @@ void ui_check(int x, int y, char *label, int on) {
         while (k < 7) { d_rect(x + 3 + k, y + (k < 2 ? 5 + k : 9 - k), 2, 2, ui_style == S_FLAT ? C_TITLE : C_DARK); ++k; }
     }
     d_text(x + 18, y, C_DARK, F_SANS, label);
+}
+
+// ---- a dropdown ------------------------------------------------------------------
+
+void ui_drop(int x, int y, int w, struct ui_drop *d) {
+    int k;
+    d_rect(x, y, w, 22, C_WHITE);
+    if (ui_style == S_FLAT) d_recto(x, y, w, 22, d->open ? C_TITLE : C_SHADOW);
+    else d_bevel(x, y, w, 22, B_SUNKEN);
+    if (d->sel >= 0 && d->sel < d->n) d_text(x + 5, y + 5, C_DARK, F_SANS, d->items[d->sel]);
+    d_rect(x + w - 20, y + 2, 18, 18, C_FACE);
+    d_bevel(x + w - 20, y + 2, 18, 18, d->open ? B_PRESSED : B_RAISED);
+    k = 0;
+    while (k < 4) { d_rect(x + w - 15 + k, y + 9 + k, 8 - 2 * k, 1, C_DARK); ++k; }
+}
+// the list's top: under the box, or over it
+static int drop_top(int y, struct ui_drop *d) { return d->up ? y - d->n * 18 - 4 : y + 22; }
+void ui_drop_list(int x, int y, int w, struct ui_drop *d) {
+    int k, t;
+    if (!d->open) return;
+    t = drop_top(y, d);
+    d_rect(x, t, w, d->n * 18 + 4, C_WHITE);
+    d_recto(x, t, w, d->n * 18 + 4, C_DARK);
+    k = 0;
+    while (k < d->n) {
+        if (k == d->hover) d_rect(x + 2, t + 2 + k * 18, w - 4, 18, C_SEL);
+        d_text(x + 6, t + 5 + k * 18, k == d->hover ? C_WHITE : C_DARK, F_SANS, d->items[k]);
+        ++k;
+    }
+}
+int ui_drop_mouse(int ev, int px, int py, int x, int y, int w, struct ui_drop *d) {
+    int k, t;
+    if (d->open) {
+        t = drop_top(y, d);
+        if (ui_hit(px, py, x, t + 2, w, d->n * 18)) {
+            k = (py - t - 2) / 18;
+            if (k >= d->n) k = d->n - 1;
+            d->hover = k;
+            if (ev != E_DOWN && ev != E_UP) return 1;
+            if (ev == E_UP && k == d->sel) return 1;    // the press that opened it, let go over the chosen
+            d->open = 0;
+            if (k != d->sel) { d->sel = k; return 2; }
+            return 1;
+        }
+        if (ev == E_DOWN) { d->open = 0; return ui_hit(px, py, x, y, w, 22); }
+        return ev == E_MOVE ? 0 : 1;
+    }
+    if (ev == E_DOWN && ui_hit(px, py, x, y, w, 22)) { d->open = 1; d->hover = d->sel; return 1; }
+    return 0;
+}
+// the open list's mark, or the choice of a shut one, moved by D
+static void k_drop_move(struct ui_drop *d, int dir) {
+    if (d->open) {
+        d->hover = d->hover + dir;
+        if (d->hover < 0) d->hover = 0;
+        if (d->hover >= d->n) d->hover = d->n - 1;
+    } else {
+        d->sel = d->sel + dir;
+        if (d->sel < 0) d->sel = 0;
+        if (d->sel >= d->n) d->sel = d->n - 1;
+    }
+}
+int ui_drop_key(struct ui_drop *d, int code) {
+    if (code == KEY_ESC && d->open) { d->open = 0; return 1; }
+    if (code == KEY_ENTER) {
+        if (!d->open) { d->open = 1; d->hover = d->sel; return 1; }
+        d->open = 0;
+        if (d->hover != d->sel && d->hover >= 0) { d->sel = d->hover; return 2; }
+        return 1;
+    }
+    if (code == KEY_UP || code == KEY_DOWN) {
+        k_drop_move(d, code == KEY_UP ? 0 - 1 : 1);
+        if (!d->open) return 2;
+        return 1;
+    }
+    return 0;
+}
+
+// ---- a field that checks what is typed ----------------------------------------------
+
+void ui_field_bad(int x, int y, int w) {
+    d_recto(x, y, w, 22, 0xd03030);
+    d_recto(x + 1, y + 1, w - 2, 20, 0xd03030);
+}
+int ui_numfield_key(char *text, int max, int *caret, int code, int ch, int mods) {
+    if (ch >= 32 && (ch < '0' || ch > '9') && !(mods & M_CTRL)) return 0;
+    return ui_field_key(text, max, caret, code, ch, mods);
+}
+int ui_num_ok(char *text, int lo, int hi) {
+    int v, k;
+    if (!text[0]) return 0;
+    v = 0; k = 0;
+    while (text[k]) { if (text[k] < '0' || text[k] > '9' || k > 8) return 0; v = v * 10 + text[k] - '0'; ++k; }
+    return v >= lo && v <= hi;
 }
 
 // ---- a splitter ------------------------------------------------------------------
@@ -14125,7 +17002,8 @@ int wk_next_timer() {
 
 // ---- the clipboard ----------------------------------------------------------------
 
-int wk_clip_set(char *s, int n) {
+struct wk_clip_host wk_clip_host;
+static int clip_keep(char *s, int n) {
     char *t;
     if (n < 0) n = 0;
     if (!(t = wk_alloc(n + 1))) return 0;
@@ -14135,7 +17013,18 @@ int wk_clip_set(char *s, int n) {
     clip_text = t; clip_n = n;
     return 1;
 }
-char *wk_clip_get(int *n) { *n = clip_text ? clip_n : 0; return clip_text ? clip_text : ""; }
+int wk_clip_set(char *s, int n) {
+    if (!clip_keep(s, n)) return 0;
+    if (wk_clip_host.push) wk_clip_host.push(clip_text, clip_n);
+    return 1;
+}
+char *wk_clip_get(int *n) {
+    char *h;
+    int hn;
+    if (wk_clip_host.pull && wk_clip_host.pull(&h, &hn)) clip_keep(h, hn);
+    *n = clip_text ? clip_n : 0;
+    return clip_text ? clip_text : "";
+}
 
 // ---- menus ------------------------------------------------------------------------
 
@@ -14473,6 +17362,8 @@ void wk_screen(int w, int h) {
 
 void wk_init(struct wk_shell *s) {
     shell = s;
+    // black on white, for a shell that set no scheme (text and field are the scheme's)
+    if (!wk.text && !wk.field) wk.field = 0xffffff;
     if (!next_id) next_id = 1;
     wk.sw = gui_width(); wk.sh = gui_height();
     if (wk.sw <= 0) wk.sw = 640;
@@ -14698,6 +17589,7 @@ static void key_down(int code, int ch, int mods) {
 // A key let go matters only to a canvas: a game holds keys down.
 static void key_up(int code, int ch, int mods) {
     struct win *f;
+    if (shell && shell->keyup && shell->keyup(code, ch, mods)) return;
     if (!(f = focus())) return;
     if (f->cls->key) f->cls->key(f->id, 0, code, ch, mods);
 }

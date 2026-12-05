@@ -1,0 +1,17 @@
+StartupWinController.m
+bstub.c
+buildres.rc
+c4dos.dir
+config.c
+game.c
+game.h
+gameres.h
+gameres.rc
+kdmsound.c
+kdmsound.h
+kdmsound_sdl2.c
+kdmsound_stub.c
+kdmsound_xaudio2.cpp
+names.h
+startgtk_game.c
+startwin_game.c

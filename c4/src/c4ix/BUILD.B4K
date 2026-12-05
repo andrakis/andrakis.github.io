@@ -9,7 +9,9 @@ SET OUT /build
 # at 7.4 KB, most of it c4ix.h's struct task, at 108 bytes a member
 # (measured 2026-10-25). The 1 MB this set was for a c4lc bug,
 # g:resolvecode recursing once per instruction (fixed in 29cbac9).
-SET LC c4sc -c 65536 compile -O -c -I src/c4ix
+# -D C4IX_WORD8 on the 64-bit C4IX ($(WORD), b4ke's): c4ix.h then has 64-bit
+# file positions (C4IX_LFS), as `make c4ix.c4r` builds it with lc64
+SET LC c4sc -c 65536 compile -O -c -I src/c4ix -D C4IX_WORD$(WORD)
 SET H src/c4ix/c4ix.h
 CD $(ROOT)
 MKDIR $(OUT)/kernel
@@ -37,9 +39,15 @@ DEPS $(OUT)/kernel/loader.c4o : src/c4ix/loader.c $(H)
 RUN $(LC) src/c4ix/loader.c $(OUT)/kernel/loader.c4o
 DEPS $(OUT)/kernel/mmu.c4o : src/c4ix/mmu.c $(H)
 RUN $(LC) src/c4ix/mmu.c $(OUT)/kernel/mmu.c4o
+DEPS $(OUT)/kernel/blk.c4o : src/c4ix/blk.c $(H)
+RUN $(LC) src/c4ix/blk.c $(OUT)/kernel/blk.c4o
+DEPS $(OUT)/kernel/ext2.c4o : src/c4ix/ext2.c $(H)
+RUN $(LC) src/c4ix/ext2.c $(OUT)/kernel/ext2.c4o
+DEPS $(OUT)/kernel/net.c4o : src/c4ix/net.c $(H)
+RUN $(LC) src/c4ix/net.c $(OUT)/kernel/net.c4o
 DEPS $(OUT)/kernel/init.c4o : src/c4ix/init.c $(H)
 RUN $(LC) src/c4ix/init.c $(OUT)/kernel/init.c4o
-SET OBJS boot.c4o console.c4o va.c4o host.c4o sl4b.c4o task.c4o sched.c4o vfs.c4o sys.c4o c4ke.c4o loader.c4o mmu.c4o init.c4o
+SET OBJS boot.c4o console.c4o va.c4o host.c4o sl4b.c4o task.c4o sched.c4o vfs.c4o sys.c4o c4ke.c4o loader.c4o mmu.c4o blk.c4o ext2.c4o net.c4o init.c4o
 CD $(OUT)/kernel
 LIST c4ix.objs $(OBJS)
 DEPS $(OUT)/c4ix.c4r : $(OBJS)

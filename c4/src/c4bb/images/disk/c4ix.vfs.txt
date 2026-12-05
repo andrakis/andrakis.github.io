@@ -16,12 +16,17 @@
 # (built and named plainly as vfsload.c4r, not the c4ix-NAME.c4r
 # convention every other user program follows), not a typical app.
 # c4m is c4m.c built for C4IX (build-images.sh), not a src/c4ix/user program
-BIN_ALL = hello uhello echo wc cat sh ps bench cycles ls mkdir top spin pin nice fmt gui desktop tar gunzip crc32 splash b4ke cc c4m persist dmesg free
+BIN_ALL = hello uhello echo wc cat sh ps bench cycles ls mkdir top spin pin nice fmt gui desktop tar gunzip crc32 splash b4ke cc c4m persist dmesg free mount umount df cp mkfs chmod shutdown reboot install ping ifconfig nc netstat httpd hload nslookup threadtest busybox
 # The toolchain (docs/c4ix-desktop.md, part three): C4KE programs, which
 # run here through the compatibility layer, and write what they build
 # through its OP_VFS_PUT. In /bin only, under their own names.
 # c4sc is the compiled c4lc, what the BUILD.B4K files under /usr run.
 TOOLS = c4cc c4rlink c4rdump cpp c4sp c4th c4sc
+# Busybox's network applets (docs/busybox-port.md): /bin/busybox, in
+# BIN_ALL above, runs the one its first argument or its own name says.
+# Their names are in /usr/busybox/bin, off PATH: C4IX's own ping, nc,
+# httpd and nslookup keep those names in /bin.
+BUSYBOX = wget nc telnet httpd ping nslookup
 # Unpacked over / after everything above, by c4ix-persist (which then
 # lays the last session's saved changes over it): in the background
 # at the console's boot (vfsload prints the task; "wait ID" blocks on it),
@@ -47,6 +52,8 @@ ARCHIVES = c4ix-root.tgz
 		libctest: c4ix-libctest.c4r
 		pictest: c4ix-pictest.c4r
 		unixtest: c4ix-unixtest.c4r
+		nettest: c4ix-nettest.c4r
+		pthreadtest: c4ix-pthreadtest.c4r
 	# the person's own files: the web page's Uploads, each on drive 0 as
 	# home/NAME too and listed in c4ix.sizes (libjs/uploads.js). Empty
 	# where there are none, and on a disk with no c4ix.sizes.
@@ -73,6 +80,12 @@ ARCHIVES = c4ix-root.tgz
 		# c4m.c and load-c4r.c, so cd /usr; c4m load-c4r.c -- c4ke.c4r
 		# works here as it does on the host
 		c4ke.c4r: ilink(/usr/lib/c4ke.c4r)
+		# Busybox's applets by name: PATH=/usr/busybox/bin:$PATH puts
+		# them first (BUSYBOX, above)
+		busybox/:
+			bin/:
+				each($BUSYBOX):
+					$1: ilink(/bin/busybox)
 		# headers a program compiled here is built against
 		include/:
 			window.h: c4ix-window.h
@@ -112,6 +125,35 @@ ARCHIVES = c4ix-root.tgz
 			# compiled in
 			advent/:
 				advent.c4r: c4ix-advent.c4r
+			# Blood (games/blood): Blood-RE's game, built by c4cxx and c4lc, with
+			# Monolith's shareware episode (version 1.11) and every one of its files
+			blood/:
+				blood.c4r: c4ix-blood.c4r
+				BLOOD.CFG: blood-BLOOD.CFG
+				BLOOD.EXE: blood-BLOOD.EXE
+				BLOOD.INI: blood-BLOOD.INI
+				BLOOD.RFF: blood-BLOOD.RFF
+				BLOOD000.DEM: blood-BLOOD000.DEM
+				BLOOD001.DEM: blood-BLOOD001.DEM
+				BLOOD002.DEM: blood-BLOOD002.DEM
+				BLOODHLP.TXT: blood-BLOODHLP.TXT
+				COMMIT.DAT: blood-COMMIT.DAT
+				COMMIT.EXE: blood-COMMIT.EXE
+				DOS4GW.EXE: blood-DOS4GW.EXE
+				GUI.RFF: blood-GUI.RFF
+				MODEM.PCK: blood-MODEM.PCK
+				MONOLITH.TXT: blood-MONOLITH.TXT
+				README.TXT: blood-README.TXT
+				SETMAIN.EXE: blood-SETMAIN.EXE
+				SETUP.EXE: blood-SETUP.EXE
+				SHARE000.ART: blood-SHARE000.ART
+				SOUNDS.RFF: blood-SOUNDS.RFF
+				SURFACE.DAT: blood-SURFACE.DAT
+				TABLES.DAT: blood-TABLES.DAT
+				TENGAME.INI: blood-TENGAME.INI
+				UNSTALL.EXE: blood-UNSTALL.EXE
+				VOXEL.DAT: blood-VOXEL.DAT
+				BUILDLIC.TXT: blood-buildlic.txt
 			# The BSD games (games/bsdgames), and what they read, which is lazy (hostdir,
 			# vfsload.c)
 			bsdgames/:
@@ -241,6 +283,15 @@ ARCHIVES = c4ix-root.tgz
 				DEMO3_3.DMO
 				DEMO4_3.DMO
 				VENDOR.DOC
+			# Shadow Warrior (games/sw): the game and 3D Realms' shareware episode;
+			# and the full game from the person's own SW.GRP, which the page's
+			# Uploads put in /home/sw or /home (sw -home)
+			sw/:
+				sw.c4r: c4ix-sw.c4r
+				SWSW.GRP
+				sw.rts: SW.RTS
+				LICENSE.TXT: sw-license.txt
+				BUILDLIC.TXT: sw-buildlic.txt
 			# OpenTyrian (games/tyrian): the game, and Tyrian 2.1's
 			# data -- which may not be passed on, so it is on the disk
 			# only where build-images.sh found it to copy: whatever is
@@ -273,6 +324,7 @@ ARCHIVES = c4ix-root.tgz
 				taipei: ilink(/usr/games/ace/taipei.c4r)
 				thornq: ilink(/usr/games/ace/thornq.c4r)
 				advent: ilink(/usr/games/advent/advent.c4r)
+				blood: ilink(/usr/games/blood/blood.c4r)
 				fish: ilink(/usr/games/bsdgames/fish.c4r)
 				wump: ilink(/usr/games/bsdgames/wump.c4r)
 				pig: ilink(/usr/games/bsdgames/pig.c4r)
@@ -353,6 +405,7 @@ ARCHIVES = c4ix-root.tgz
 				quake: ilink(/usr/games/quake/quake.c4r)
 				rott: ilink(/usr/games/rott/rott.c4r)
 				rottreg: ilink(/usr/games/rott/rottreg.c4r)
+				sw: ilink(/usr/games/sw/sw.c4r)
 				tyrian: ilink(/usr/games/tyrian/tyrian.c4r)
 				wolf3d: ilink(/usr/games/wolf3d/wolf3d.c4r)
 				wolf3d6: ilink(/usr/games/wolf3d/wolf3d6.c4r)

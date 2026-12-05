@@ -112,8 +112,11 @@ static void vfs_ramuse(struct vnode *d, int *c) {
     }
 }
 
+enum { VFS_MOUNTS = 4 };            // disks mounted at once (vfs_mount)
+static int vfs_mounts_text(char *out, int max);
+static int vfs_puts(char *p, int n, char *s) { while (*s) { p[n] = *s; ++n; ++s; } return n; }
 static void vfs_proc(struct vnode *vn) {
-    int ms, n, size, r[2], c[12];
+    int ms, n, size, k, r[2], c[12];
     // /proc/kmsg: the kernel log (console.c), as dmesg prints it
     if (vn->name[0] == 'k') {
         if (!vn_grow(vn, KLOG_MAX + 1)) return;
@@ -128,6 +131,40 @@ static void vfs_proc(struct vnode *vn) {
     // block of frames, how many, the frames in use in them and the blocks
     // less than an eighth in use (mmu_counts), and swap: its slots, the pages out
     // and in since boot, the tasks load control holds, the pages moved in memory
+    // /proc/disks: the block devices, "hd0 SECTORS rw" a line, and each
+    // partition after its disk, "hd0p1 SECTORS rw START TYPE" (blk.c)
+    if (vn->name[0] == 'd') {
+        size = blk_count();
+        if (!vn_grow(vn, size * 5 * 48 + 1)) return;
+        n = 0; ms = 0;
+        while (ms < size * 5) {
+            k = ms % 5 ? blk_part(ms / 5, ms % 5) : ms / 5;
+            if (blk_valid(k)) {
+                blk_name(k, vn->data + n);
+                while (vn->data[n]) ++n;
+                vn->data[n++] = ' ';
+                n = n + vfs_dec(vn->data + n, blk_sectors(k));
+                if (blk_flags(k) & 1) { memcpy(vn->data + n, " ro", 3); } else { memcpy(vn->data + n, " rw", 3); }
+                n = n + 3;
+                if (ms % 5) {
+                    vn->data[n++] = ' ';
+                    n = n + vfs_dec(vn->data + n, blk_start(k));
+                    vn->data[n++] = ' ';
+                    n = n + vfs_dec(vn->data + n, blk_type(k));
+                }
+                vn->data[n++] = '\n';
+            }
+            ++ms;
+        }
+        vn->size = n;
+        return;
+    }
+    // /proc/mounts: the disks mounted, "hd0 /mnt/disk ext2 rw" a line
+    if (vn->name[0] == 'm' && vn->name[1] == 'o') {
+        if (!vn_grow(vn, VFS_MOUNTS * (PATH_MAX + 40) + 1)) return;
+        vn->size = vfs_mounts_text(vn->data, VFS_MOUNTS * (PATH_MAX + 40));
+        return;
+    }
     if (vn->name[0] == 'm') {
         if (!vn_grow(vn, 640)) return;
         r[0] = 0; r[1] = 0;
@@ -162,6 +199,40 @@ static void vfs_proc(struct vnode *vn) {
         }
         n = vfs_kv(vn->data, n, "spilled ", sl4b_spilled());
         n = vfs_kv(vn->data, n, "rqlost ", sched_rqlost);
+        vn->data[n] = 0;
+        vn->size = n;
+        return;
+    }
+    // /proc/cpuinfo: a block a processor, as Linux's: its number, the
+    // machine (c4m, its word size, libjs's or a native one) and what the
+    // host gives (host_info's bits, by name)
+    if (vn->name[0] == 'c' && vn->name[1] == 'p') {
+        k = host_info();
+        if (!vn_grow(vn, (smp_ncpu > 0 ? smp_ncpu : 1) * 320 + 64)) return;
+        n = 0; size = 0;
+        while (size < (smp_ncpu > 0 ? smp_ncpu : 1)) {
+            n = vfs_puts(vn->data, n, "processor\t: ");
+            n = n + vfs_dec(vn->data + n, size);
+            n = vfs_puts(vn->data, n, "\nmodel name\t: c4m");
+            if (k & C4IX_I_C4MJS) n = vfs_puts(vn->data, n, " (libjs)");
+            n = vfs_puts(vn->data, n, ", ");
+            n = n + vfs_dec(vn->data + n, (int)sizeof(int) * 8);
+            n = vfs_puts(vn->data, n, "-bit words\nword size\t: ");
+            n = n + vfs_dec(vn->data + n, (int)sizeof(int) * 8);
+            n = vfs_puts(vn->data, n, "\nprocessors\t: ");
+            n = n + vfs_dec(vn->data + n, smp_ncpu > 0 ? smp_ncpu : 1);
+            n = vfs_puts(vn->data, n, "\nflags\t\t:");
+            if (k & C4IX_I_HRT) n = vfs_puts(vn->data, n, " hrt");
+            if (k & C4IX_I_SIG) n = vfs_puts(vn->data, n, " signals");
+            if (k & C4IX_I_FLT) n = vfs_puts(vn->data, n, " float");
+            if (k & C4IX_I_FPU) n = vfs_puts(vn->data, n, " fpu");
+            if (k & C4IX_I_PROT) n = vfs_puts(vn->data, n, " protected");
+            if (k & C4IX_I_SMP) n = vfs_puts(vn->data, n, (k & C4IX_I_PAR) ? " smp threads" : " smp");
+            if (k & C4IX_I_MMU) n = vfs_puts(vn->data, n, " mmu");
+            if (k & C4IX_I_BLK) n = vfs_puts(vn->data, n, " disks");
+            n = vfs_puts(vn->data, n, "\n\n");
+            ++size;
+        }
         vn->data[n] = 0;
         vn->size = n;
         return;
@@ -223,6 +294,9 @@ void vfs_init() {
     // that in any Unix -- so this one is made here rather than
     // silently conjured on first use.
     vfs_mkdir("/tmp");
+    // /dev/null: reads end at once, writes go nowhere (VN_NULL)
+    vfs_mkdir("/dev");
+    if ((vn = vfs_ramfile("/dev/null"))) vn->type = VN_NULL;
     // /proc/uptime, the clock (vfs_proc)
     vfs_boot_ms = __time();
     vfs_mkdir("/proc");
@@ -233,6 +307,12 @@ void vfs_init() {
     if ((vn = vfs_ramfile("/proc/cache"))) vn->type = VN_PROC;
     // /proc/meminfo: where memory is, which free prints (vfs_proc)
     if ((vn = vfs_ramfile("/proc/meminfo"))) vn->type = VN_PROC;
+    // /proc/cpuinfo: the processors, the machine's word (vfs_proc)
+    if ((vn = vfs_ramfile("/proc/cpuinfo"))) vn->type = VN_PROC;
+    // /proc/mounts: the disks mounted (vfs_mount)
+    if ((vn = vfs_ramfile("/proc/mounts"))) vn->type = VN_PROC;
+    // /proc/disks: the block devices (blk.c)
+    if ((vn = vfs_ramfile("/proc/disks"))) vn->type = VN_PROC;
     vfs_cache_init();
     // /var/log/kernel: the console, logged (console.c)
     con_logopen();
@@ -272,6 +352,7 @@ int vfs_isdir(struct vnode *vn) {
 struct vnode *vfs_cwd() {
     struct task *t;
     if (!(t = sched_current())) return rootdir;
+    t = FDT(t);
     if (!t->cwd) t->cwd = rootdir;
     return t->cwd;
 }
@@ -320,10 +401,11 @@ static struct vnode *vfs_walk(char *path, int create, int mkdir) {
     return vn_res(vfs_walk2(path, create, mkdir));
 }
 
+static int vfs_e2_nomake;         // vfs_link's walk: the disk's entry is ext2_link's
 static struct vnode *vfs_walk2(char *path, int create, int mkdir) {
     struct vnode *dir;
     struct vnode *vn;
-    int i, start, len;
+    int i, start, len, ino;
 
     dir = (path[0] == '/') ? rootdir : vfs_cwd();
     i = 0;
@@ -350,6 +432,14 @@ static struct vnode *vfs_walk2(char *path, int create, int mkdir) {
             if (path[i]) return 0;
             if (!(vn = vn_alloc(mkdir ? VN_DIR : VN_RAMFILE))) return 0;
             vfs_namecpy2(vn->name, path + start, len);
+            if (dir->e2 && !vfs_e2_nomake) {
+                // on the disk first: refused there (full, read-only), not made
+                if (mkdir) ino = ext2_mkdir(dir->e2, dir->e2ino, vn->name, 493);
+                else ino = ext2_create(dir->e2, dir->e2ino, vn->name, 420);
+                if (!ino) { sl4b_free(vn_cache, (char *)vn); return 0; }
+                ext2_commit(dir->e2);
+                vn->e2 = dir->e2; vn->e2ino = ino; vn->mode = (mkdir ? 493 : 420) | 4096;
+            }
             vn->parent = dir;
             vn->next = dir->child;
             dir->child = vn;
@@ -383,6 +473,7 @@ static void vn_unback(struct vnode *vn);
 void vfs_touch(struct vnode *vn) {
     vfs_clock = vfs_clock + 1;
     vn->mtime = vfs_clock;
+    if (vn->e2 && vn->type == VN_RAMFILE) vn->e2dirty = 1;
     // what it holds now is its own, not the host's
     if (vn->backed) vn_unback(vn);
     vn->sig = 0;
@@ -542,6 +633,7 @@ static void vn_release(struct vnode *vn) {
     --vn->refs;
     if (vn->refs > 0) return;
     if (vn->type == VN_HOSTFILE) { close(vn->host); }
+    if (vn->type == VN_SOCK) net_close(vn->host);
     // RAM files and directories outlive their descriptors: they ARE
     // the filesystem.
     if (vn->type == VN_RAMFILE) return;
@@ -673,13 +765,86 @@ static int vfs_dirent_make(struct vnode *dir, char *pfx, int pl, char *name, int
 }
 
 static void vfs_dirlist(struct vnode *dir);
+static void e2_dirlist(struct vnode *dir);
 
 // (lookups take no lock, and this changes the tree)
 static void vfs_dirfill(struct vnode *dir) {
-    if (!dir || dir->type != VN_DIR || !dir->hostname) return;
+    if (!dir || dir->type != VN_DIR || (!dir->hostname && !dir->e2unlisted)) return;
     sched_lock();
-    if (dir->hostname) vfs_dirlist(dir);
+    if (dir->e2unlisted) e2_dirlist(dir);
+    else if (dir->hostname) vfs_dirlist(dir);
     sched_unlock();
+}
+
+// ---- a disk's directories and files (ext2.c; docs/c4ix-ext2.md 3) ----
+//
+// A mounted directory and everything under it is backed by the disk: a
+// directory's entries are made from its ext2 entries when it is first
+// looked in, each file lazy until it is read (then read in whole and
+// kept as a cache, or a big one read a range at a time), as a host's
+// are. What changes is RAM's until its last writer closes it, and then
+// the disk's again: the file rewritten (e2_flush). Making and removing go
+// to the disk at once. Stamped 0 as a host's files are: older than
+// anything made since the boot.
+static void e2_backed(struct vnode *vn, struct e2fs *fs, int ino) {
+    int st[6];
+    vn->e2 = fs;
+    vn->e2ino = ino;
+    vn->mtime = 0;
+    if (ext2_stat(fs, ino, st) < 0) return;
+    vn->mode = (st[0] & 4095) | 4096;     // its own: even 0000
+    if (vn->type == VN_DIR) { vn->e2unlisted = 1; return; }
+    // its whole size, and what a word holds of it (2 GB less a byte, on a
+    // 32-bit build): a bigger one is read where it is, a range at a time
+    vn->e2size = ext2_size(fs, ino);
+    vn->size = C4OFF_WORD(vn->e2size);
+    vn->lazy = 1;
+    vn->backed = 1;
+    ++vfs_nlazy;
+    vfs_lazybytes = vfs_lazybytes + st[1];
+}
+static void e2_dirlist(struct vnode *dir) {
+    char name[VN_NAME_MAX];
+    struct vnode *vn;
+    int pos, ino, isdir, n;
+    dir->e2unlisted = 0;
+    pos = 0;
+    while (ext2_dir_next(dir->e2, dir->e2ino, &pos, name, &ino, &isdir)) {
+        if (vfs_nameeq(name, ".") || vfs_nameeq(name, "..")) continue;
+        n = 0; while (name[n]) ++n;
+        if (vfs_child(dir, name, n)) continue;
+        if (!(vn = vn_alloc(isdir ? VN_DIR : VN_RAMFILE))) return;
+        vfs_namecpy(vn->name, name);
+        vn->parent = dir;
+        vn->next = dir->child;
+        dir->child = vn;
+        e2_backed(vn, dir->e2, ino);
+    }
+}
+// a disk's file written back: its bytes the disk's again, and a cache
+static int e2_flush(struct vnode *vn) {
+    if (!vn->e2 || !vn->e2dirty || vn->type != VN_RAMFILE || vn->lazy) return 0;
+    if (ext2_write(vn->e2, vn->e2ino, vn->data, vn->size) < 0) {
+        klog("ext2: %s: could not be written back to the disk\n", vn->name);
+        return 0 - 1;
+    }
+    vn->e2dirty = 0;
+    ext2_commit(vn->e2);
+    if (!vn->backed && vn_droppable(vn)) { vn->backed = 1; cache_in(vn); }
+    return 0;
+}
+// every changed file under DIR written back; how many could not be
+static int e2_flush_tree(struct vnode *dir) {
+    struct vnode *vn;
+    int bad;
+    bad = 0;
+    vn = dir->child;
+    while (vn) {
+        if (vn->type == VN_DIR) bad = bad + e2_flush_tree(vn);
+        else if (vn->e2dirty && e2_flush(vn) < 0) ++bad;
+        vn = vn->next;
+    }
+    return bad;
 }
 
 static void vfs_dirlist(struct vnode *dir) {
@@ -827,7 +992,17 @@ int vfs_fill(struct vnode *vn) {
     char *nd;
     if (!vn || !vn->lazy) return 1;
     size = vn->size;
+    if (vn->e2 && vn->e2size > size) return 0;    // more than a word's worth: never in RAM whole
     if (!(nd = vfs_malloc(size + 1))) return 0;
+    if (vn->e2) {
+        got = ext2_read(vn->e2, vn->e2ino, nd, 0, size);
+        if (got < 0) got = 0;
+        nd[got] = 0;
+        vn_unlazy(vn);
+        vn->data = nd; vn->cap = size + 1; vn->size = got;
+        if (vn->backed) cache_in(vn);
+        return 1;
+    }
     if ((fd = open(vn->hostname, 0)) < 0) {
         free(nd);
         vn_unlazy(vn);
@@ -849,19 +1024,22 @@ int vfs_fill(struct vnode *vn) {
 // LEN bytes of a RAM file from POS, into BUF: from RAM, or from the host
 // where it is still there and the host reads spans. Fewer at the end;
 // -1 when they cannot be had.
-int vfs_pread(struct vnode *vn, char *buf, int pos, int len) {
+int vfs_pread(struct vnode *vn, char *buf, c4off pos, int len) {
     int n;
     if (pos < 0 || len < 0) return -1;
     sched_lock();
-    n = vn->size - pos;
-    if (n > len) n = len;
+    // a disk's file (ext2) to its whole size, past 2 GB with C4IX_LFS
+    if (pos >= VN_END(vn)) { sched_unlock(); return 0; }
+    n = len;
+    if (VN_END(vn) - pos < n) n = (int)(VN_END(vn) - pos);
     if (n <= 0) { sched_unlock(); return 0; }
-    if (vn->lazy && vfs_spans) n = vfs_span_read(vn, buf, pos, n);
+    if (vn->lazy && vn->e2) n = ext2_read(vn->e2, vn->e2ino, buf, pos, n);
+    else if (vn->lazy && vfs_spans) n = vfs_span_read(vn, buf, (int)pos, n);
     else if (vn->lazy && !vfs_fill(vn)) n = -1;
     else {
-        if (n > vn->size - pos) n = vn->size - pos;   // a host file that went
-        if (n < 0) n = 0;
-        memcpy(buf, vn->data + pos, n);
+        if (pos >= vn->size) n = 0;                  // a host file that went
+        else if (n > vn->size - (int)pos) n = vn->size - (int)pos;
+        if (n > 0) memcpy(buf, vn->data + (int)pos, n);
         cache_use(vn);
     }
     sched_unlock();
@@ -902,11 +1080,13 @@ static int vn_is_program(struct vnode *vn) {
 void vn_stat(struct vnode *vn, int *out, int n) {
     int st[ST_WORDS];
     int i;
+    c4off sz;
     if (vn->type == VN_PROC) {
         // a file to anything that asks, read-only, as long as it is now
         vfs_proc(vn);
         st[ST_TYPE] = 2; st[ST_SIZE] = vn->size; st[ST_PROG] = 0; st[ST_MTIME] = vn->mtime;
         st[ST_INO] = vn->ino; st[ST_NLINK] = 1; st[ST_MODE] = 33060; st[ST_DEV] = 1;   // S_IFREG|0444
+        st[ST_SIZE_LO] = vn->size; st[ST_SIZE_HI] = 0;
         if (n <= 0) n = 4;
         if (n > ST_WORDS) n = ST_WORDS;
         i = 0;
@@ -915,6 +1095,13 @@ void vn_stat(struct vnode *vn, int *out, int n) {
     }
     st[ST_TYPE] = vn->type == VN_DIR ? 1 : (vn->type == VN_RAMFILE ? 2 : 3);
     st[ST_SIZE] = vn->type == VN_RAMFILE ? vn->size : 0;
+    // the size whole, two words of 32 bits: a disk's file past 2 GB
+    sz = vn->type == VN_RAMFILE ? VN_END(vn) : 0;
+#ifdef C4IX_LFS
+    st[ST_SIZE_LO] = (int)(sz & 0xFFFFFFFFll); st[ST_SIZE_HI] = (int)(sz >> 32);
+#else
+    st[ST_SIZE_LO] = sz; st[ST_SIZE_HI] = 0;
+#endif
     st[ST_PROG] = vn_is_program(vn);
     st[ST_MTIME] = vn->mtime;
     st[ST_INO] = vn->ino;
@@ -923,6 +1110,9 @@ void vn_stat(struct vnode *vn, int *out, int n) {
                 : vn->type == VN_PIPE ? 4534 : 8630;   // S_IFDIR|0755, S_IFREG|0755 or 0644, S_IFIFO|0666, S_IFCHR|0666
     st[ST_DEV] = (vn->type == VN_DIR && vn->hostname) ? 3
                : (vn->type == VN_RAMFILE || vn->type == VN_DIR) ? 1 : vn->type == VN_HOSTFILE ? 2 : 0;
+    if (vn->e2) st[ST_DEV] = 4;
+    // a mode of its own (a disk's file's, or chmod's): its bits, with the type's
+    if (vn->mode) st[ST_MODE] = (st[ST_MODE] & 61440) | (vn->mode & 4095);
     if (n <= 0) n = 4;
     if (n > ST_WORDS) n = ST_WORDS;
     i = 0;
@@ -950,7 +1140,21 @@ int vfs_link(char *path, char *newpath) {
         sched_unlock();
         return -1;
     }
-    if (!(l = vfs_walk2(newpath, 1, 0))) { sched_unlock(); return -1; }   // its directory is not there
+    vfs_e2_nomake = 1;
+    l = vfs_walk2(newpath, 1, 0);
+    vfs_e2_nomake = 0;
+    if (!l) { sched_unlock(); return -1; }   // its directory is not there
+    if (l->parent->e2 || vn->e2) {
+        // on a disk, a link is the disk's: the same filesystem's only
+        if (l->parent->e2 != vn->e2 || ext2_link(vn->e2, l->parent->e2ino, l->name, vn->e2ino) < 0) {
+            vn_detach(l);
+            sl4b_free(vn_cache, (char *)l);
+            sched_unlock();
+            return -1;
+        }
+        l->e2 = vn->e2;
+        ext2_commit(vn->e2);
+    }
     l->type = VN_LINK;
     l->target = vn;
     l->lnext = vn->links;
@@ -1013,6 +1217,7 @@ int vfs_put(char *path, char *buf, int len) {
     vn->data[len] = 0;
     vn->size = len;
     vfs_touch(vn);
+    if (vn->e2) e2_flush(vn);     // no descriptor to close: the disk's now
     sched_unlock();
     return 0;
 }
@@ -1092,6 +1297,15 @@ int vfs_unlink(char *path) {
     if (!vn || vn == rootdir || !vn->parent ||
         (vn->type == VN_DIR && vn->child) ||
         (vn->type != VN_DIR && vn->type != VN_RAMFILE && vn->type != VN_LINK)) { sched_unlock(); return -1; }
+    // a disk's mount point is unmounted, not removed; an entry on a disk
+    // goes from the disk first (an open file there stays, as the VFS's does)
+    if (vn->e2 && (vn->parent->e2 != vn->e2 || vn->e2ino == 2)) { sched_unlock(); return -1; }
+    if (vn->parent->e2) {
+        if (vn->type == VN_RAMFILE && !vn->nlinks && vn->refs > 0) { sched_unlock(); return -1; }
+        if (ext2_unlink(vn->parent->e2, vn->parent->e2ino, vn->name) < 0) { sched_unlock(); return -1; }
+        ext2_commit(vn->parent->e2);
+        if (vn->type == VN_RAMFILE && !vn->nlinks) vn->e2dirty = 0;
+    }
     if (vn->type == VN_LINK) {
         vn_detach(vn);
         l = vn->target;
@@ -1151,6 +1365,12 @@ int vfs_rename(char *path, char *newname) {
     sched_lock();
     vn = vfs_walk2(path, 0, 0);   // a link is renamed, not its file
     if (!vn || vn == rootdir || !vn->parent || vn->type == VN_PROC || vfs_child(vn->parent, newname, n)) { sched_unlock(); return -1; }
+    if (vn->parent->e2 && ext2_rename(vn->parent->e2, vn->parent->e2ino, vn->name, vn->parent->e2ino, newname) < 0) {
+        ext2_commit(vn->parent->e2);
+        sched_unlock();
+        return -1;
+    }
+    if (vn->parent->e2) ext2_commit(vn->parent->e2);
     vfs_namecpy(vn->name, newname);
     sched_unlock();
     return 0;
@@ -1171,7 +1391,213 @@ int vfs_chdir(char *path) {
     if (!(vn = vfs_lookup(path))) return -1;
     if (!vfs_isdir(vn)) return -1;
     if (!(t = sched_current())) return -1;
-    t->cwd = vn;
+    FDT(t)->cwd = vn;
+    return 0;
+}
+
+// ---- mounting a disk (docs/c4ix-ext2.md 3) ----
+
+static struct vnode *vfs_mpt[VFS_MOUNTS];   // each mount's directory
+static struct e2fs *vfs_mfs[VFS_MOUNTS];
+
+// block device DEV's ext2 filesystem at PATH, an empty directory (made if
+// there is none): 0, or -1
+int vfs_mount(int dev, char *path, int ro) { return vfs_mount_sub(dev, 0, path, ro); }
+
+// / on a disk (init --root hd0p1; docs/c4ix-install.md): the root
+// directory backed by DEV's ext2 as a mounted directory is, listed when
+// first looked in. What the RAM has there already -- /proc, /tmp -- stays
+// in front, a disk's entry of the same name unseen; anything made at the
+// top otherwise is the disk's. Unmounted only at shutdown. 0, or -1
+int vfs_rootdev = 0 - 1;
+int vfs_mount_root(int dev) {
+    struct e2fs *fs;
+    int i;
+    sched_lock();
+    i = 0;
+    while (i < VFS_MOUNTS && vfs_mpt[i]) ++i;
+    if (i == VFS_MOUNTS || rootdir->e2 || !(fs = ext2_mount(dev, 0))) { sched_unlock(); return 0 - 1; }
+    rootdir->e2 = fs;
+    rootdir->e2ino = 2;
+    rootdir->e2unlisted = 1;
+    vfs_mpt[i] = rootdir;
+    vfs_mfs[i] = fs;
+    vfs_rootdev = dev;
+    klog("ext2: %s mounted on /%s\n", blk_nm(dev), ext2_ro(fs) ? ", read-only" : "");
+    sched_unlock();
+    return 0;
+}
+// ... SUB, a directory on it (0: its root), there instead: --home hd0p1
+// is the disk's /home at /home (init.c). A host's directory with nothing
+// in it may be mounted over (the boot disk's empty home/, where there
+// are no uploads).
+int vfs_mount_sub(int dev, char *sub, char *path, int ro) {
+    struct vnode *dir;
+    struct e2fs *fs;
+    int i, ino, st[6];
+    sched_lock();
+    i = 0;
+    while (i < VFS_MOUNTS && vfs_mpt[i]) ++i;
+    if (i == VFS_MOUNTS) { sched_unlock(); return 0 - 1; }
+    if (!(dir = vfs_walk(path, 0, 0))) dir = vfs_walk(path, 1, 1);
+    if (!dir || dir->type != VN_DIR || dir == rootdir || dir->e2) { sched_unlock(); return 0 - 1; }
+    vfs_dirfill(dir);
+    if (dir->child) { sched_unlock(); return 0 - 1; }
+    if (!(fs = ext2_mount(dev, ro))) { sched_unlock(); return 0 - 1; }
+    ino = 2;
+    if (sub && sub[0]) {
+        while (*sub == '/') ++sub;
+        if ((ino = ext2_lookup(fs, 2, sub)) <= 0 || ext2_stat(fs, ino, st) < 0 || ((st[0] >> 12) & 15) != 4) {
+            klog("ext2: %s has no directory /%s\n", blk_nm(dev), sub);
+            ext2_umount(fs);
+            sched_unlock();
+            return 0 - 1;
+        }
+    }
+    if (dir->hostname) { free(dir->hostname); dir->hostname = 0; }
+    dir->e2 = fs;
+    dir->e2ino = ino;
+    dir->e2unlisted = 1;
+    vfs_mpt[i] = dir;
+    vfs_mfs[i] = fs;
+    klog("ext2: %s%s%s mounted on %s%s\n", blk_nm(dev), sub ? ":/" : "", sub ? sub : "", path, ext2_ro(fs) ? ", read-only" : "");
+    sched_unlock();
+    return 0;
+}
+
+// is anything under DIR open, or a task's working directory
+static int e2_busy(struct vnode *dir) {
+    struct vnode *vn;
+    struct task *t;
+    t = task_head;
+    while (t) { if (t->cwd == dir) return 1; t = t->next; }
+    vn = dir->child;
+    while (vn) {
+        if (vn->refs > 0 || vn->held) return 1;
+        if (vn->type == VN_DIR && e2_busy(vn)) return 1;
+        vn = vn->next;
+    }
+    return 0;
+}
+// DIR's entries let go (their files written back already)
+static void e2_forget(struct vnode *dir) {
+    struct vnode *vn, *nx;
+    vn = dir->child;
+    while (vn) {
+        nx = vn->next;
+        if (vn->type == VN_DIR) e2_forget(vn);
+        if (vn->type == VN_RAMFILE) { cache_out(vn); vn_unlazy(vn); if (vn->data) free(vn->data); }
+        if (vn->hostname) free(vn->hostname);
+        sl4b_free(vn_cache, (char *)vn);
+        vn = nx;
+    }
+    dir->child = 0;
+}
+// the disk mounted at PATH: what changed written back, its entries let
+// go, the filesystem marked clean. 0, or -1 (not a mount, or busy)
+int vfs_umount(char *path) {
+    struct vnode *dir;
+    int i;
+    sched_lock();
+    dir = vfs_walk(path, 0, 0);
+    i = 0;
+    while (i < VFS_MOUNTS && (!vfs_mpt[i] || vfs_mpt[i] != dir)) ++i;
+    // / is the shutdown's to let go (vfs_umount_all)
+    if (i == VFS_MOUNTS || dir == rootdir || e2_busy(dir)) { sched_unlock(); return 0 - 1; }
+    // files the disk could not take (it is full): kept, and the mount with
+    // them, until there is room or they are removed -- not dropped unsaid
+    if (e2_flush_tree(dir)) { sched_unlock(); return 0 - 2; }
+    e2_forget(dir);
+    ext2_umount(vfs_mfs[i]);
+    dir->e2 = 0; dir->e2ino = 0; dir->e2unlisted = 0;
+    vfs_mpt[i] = 0; vfs_mfs[i] = 0;
+    sched_unlock();
+    return 0;
+}
+// what is mounted, for /proc/mounts: "hd0 /mnt/disk ext2 rw\n" a line
+static int vfs_mounts_text(char *out, int max) {
+    struct vnode *up[32];
+    struct vnode *vn;
+    int i, n, k, depth;
+    n = 0;
+    i = 0;
+    while (i < VFS_MOUNTS) {
+        if (vfs_mpt[i] && n + PATH_MAX + 32 < max) {
+            blk_name(ext2_dev(vfs_mfs[i]), out + n);
+            while (out[n]) ++n;
+            out[n++] = ' ';
+            // its path, from the root: the directories up to it, then down
+            depth = 0;
+            vn = vfs_mpt[i];
+            while (vn && vn != rootdir && depth < 32) { up[depth] = vn; ++depth; vn = vn->parent; }
+            if (!depth) out[n++] = '/';           // / itself (--root)
+            while (depth > 0) {
+                --depth;
+                out[n++] = '/';
+                k = 0; while (up[depth]->name[k]) { out[n++] = up[depth]->name[k]; ++k; }
+            }
+            memcpy(out + n, " ext2 ", 6); n = n + 6;
+            if (ext2_ro(vfs_mfs[i])) { memcpy(out + n, "ro", 2); } else { memcpy(out + n, "rw", 2); }
+            n = n + 2;
+            out[n++] = '\n';
+        }
+        ++i;
+    }
+    return n;
+}
+// at shutdown: every disk's changes written, and each marked clean
+void vfs_umount_all() {
+    int i;
+    sched_lock();
+    i = 0;
+    while (i < VFS_MOUNTS) {
+        if (vfs_mpt[i]) {
+            e2_flush_tree(vfs_mpt[i]);
+            ext2_umount(vfs_mfs[i]);
+            vfs_mpt[i]->e2unlisted = 0;
+            vfs_mpt[i] = 0; vfs_mfs[i] = 0;
+        }
+        ++i;
+    }
+    sched_unlock();
+}
+
+// the counts of the disk PATH is on: ext2_statfs's six, then the device
+int vfs_statfs(char *path, int *out) {
+    struct vnode *vn;
+    sched_lock();
+    if (!(vn = vfs_walk(path, 0, 0)) || !vn->e2) { sched_unlock(); return 0 - 1; }
+    ext2_statfs(vn->e2, out);
+    out[6] = ext2_dev(vn->e2);
+    sched_unlock();
+    return 0;
+}
+// everything changed on every disk written back, and each disk's
+// superblock and cache: how many files could not be
+int vfs_sync() {
+    int i, bad;
+    sched_lock();
+    bad = 0;
+    i = 0;
+    while (i < VFS_MOUNTS) {
+        if (vfs_mpt[i]) { bad = bad + e2_flush_tree(vfs_mpt[i]); ext2_sync(vfs_mfs[i]); }
+        ++i;
+    }
+    // and every disk's cache, for what was written to it raw (SYS_BLKIO)
+    i = 0;
+    while (i < blk_count()) { blk_flush(i); ++i; }
+    sched_unlock();
+    return bad;
+}
+// PATH's permission bits made MODE's (and the disk's, on one)
+int vfs_chmod(char *path, int mode) {
+    struct vnode *vn;
+    sched_lock();
+    if (!(vn = vfs_walk(path, 0, 0)) || vn->type == VN_PROC) { sched_unlock(); return 0 - 1; }
+    if (vn->e2 && ext2_chmod(vn->e2, vn->e2ino, mode) < 0) { ext2_commit(vn->e2); sched_unlock(); return 0 - 1; }
+    if (vn->e2) ext2_commit(vn->e2);
+    vn->mode = (mode & 4095) | 4096;    // 4096: a mode of its own, even 0000
+    sched_unlock();
     return 0;
 }
 
@@ -1202,6 +1628,13 @@ struct vnode *vfs_pipe() {
     return vn_alloc(VN_PIPE);
 }
 
+// a socket's vnode (net.c's slot S)
+struct vnode *vfs_socket(int s) {
+    struct vnode *vn;
+    if ((vn = vn_alloc(VN_SOCK))) vn->host = s;
+    return vn;
+}
+
 // Wrap an already-open host descriptor. Read-only by nature: the VM
 // has no write() syscall to offer.
 struct vnode *vn_hostfile(int host) {
@@ -1223,19 +1656,39 @@ struct vnode *vn_hostfile(int host) {
 // reader instead of stopping the machine inside a host read.
 int vfs_readable(struct vnode *vn, int pos) {
     if (vn->type == VN_CONSOLE) return con_poll();
+    // a socket: a datagram waiting, or the deadline POS (net.c, SYS_RECVFROM) passed
+    if (vn->type == VN_SOCK) return net_readable(vn->host) || (pos && __time() - pos >= 0);
     if (vn->type != VN_PIPE) return 1;
     if (vn->size > vn->rpos) return 1;
     return vn->writers == 0;
 }
 
+// What SYS_POLL asks of an open file: POLL_IN when a read would not wait,
+// POLL_OUT when a write would not (a pipe grows as it is written), POLL_HUP
+// a pipe with no writers left or a connection over. A file, or a device
+// but the console, is always both.
+int vfs_pollev(struct file *f) {
+    struct vnode *vn;
+    int r;
+    vn = f->vn;
+    if (vn->type == VN_SOCK) return net_pollev(vn->host);
+    if (vn->type == VN_CONSOLE) return (con_poll() ? POLL_IN : 0) | POLL_OUT;
+    if (vn->type != VN_PIPE) return POLL_IN | POLL_OUT;
+    if ((f->flags & 3) != C4IX_O_RDONLY) return POLL_OUT;
+    r = vn->size > vn->rpos ? POLL_IN : 0;
+    if (!vn->writers) r = r | POLL_HUP;
+    return r;
+}
+
 int vfs_read(struct file *f, char *buf, int len) {
     struct vnode *vn;
-    int n, i;
+    int n, i, p;
 
     sched_lock();
     vn = f->vn;
     if (vn->type == VN_CONSOLE) { sched_unlock(); return con_read(buf, len); }
     if (vn->type == VN_HOSTFILE) { sched_unlock(); return read(vn->host, buf, len); }
+    if (vn->type == VN_SOCK) { sched_unlock(); return net_read(vn->host, buf, len); }
 
     if (vn->type == VN_PIPE) {
         n = vn->size - vn->rpos;
@@ -1248,14 +1701,15 @@ int vfs_read(struct file *f, char *buf, int len) {
         return n;
     }
 
+    if (vn->type == VN_NULL) { sched_unlock(); return 0; }
     // RAM file: read from the description's own position. /proc/uptime
     // is one too, made again whenever it is read from the start.
     if (vn->type == VN_PROC && !f->pos) vfs_proc(vn);
     // Still on the host: a small file is read in and kept, while there
     // is room; a big one -- a game's data -- is read where it is, a span
     // at a time, and never takes the RAM
-    if (vn->lazy && (!vfs_spans || (vn->size <= VFS_KEEP && !vfs_short()))) {
-        if (!vfs_fill(vn) && !vfs_spans) { sched_unlock(); return -1; }
+    if (vn->lazy && (!(vfs_spans || vn->e2) || (vn->size <= VFS_KEEP && !vfs_short()))) {
+        if (!vfs_fill(vn) && !(vfs_spans || vn->e2)) { sched_unlock(); return -1; }
     }
     if (vn->lazy) {
         n = vfs_pread(vn, buf, f->pos, len);
@@ -1263,14 +1717,86 @@ int vfs_read(struct file *f, char *buf, int len) {
         sched_unlock();
         return n;
     }
-    n = vn->size - f->pos;
-    if (n <= 0) { sched_unlock(); return 0; }
+    if (f->pos >= vn->size) { sched_unlock(); return 0; }
+    p = (int)f->pos;
+    n = vn->size - p;
     if (n > len) n = len;
-    memcpy(buf, vn->data + f->pos, n);
-    f->pos = f->pos + n;
+    memcpy(buf, vn->data + p, n);
+    f->pos = p + n;
     cache_use(vn);
     sched_unlock();
     return n;
+}
+
+// ---- a disk's big files: written where they are ----
+//
+// A disk's file is the RAM's while it is written (above), and the disk's
+// again when its last writer closes it: right for most files, but one
+// bigger than the memory cannot be held, and one of tens of MB costs that
+// much while it is (install's copies: Quake's 18 MB pak0.pak did not fit
+// a 128 MB machine). So a file grown past E2_SPILL in RAM is written out
+// and let go of there (e2_spill), and a disk's file not in RAM -- still on
+// the disk, or let go of so -- is written to the disk at once, a range at
+// a time (e2_write_through, ext2_pwrite). Reading it is as reading any
+// disk's file not in RAM: from the disk, a range at a time.
+enum { E2_SPILL = 1048576 };
+int vfs_nocommit;
+
+int vfs_on_disk(struct file *f) { return f->vn->type == VN_RAMFILE && f->vn->e2 != 0; }
+int vfs_from_device(struct file *f) { return f->vn->type == VN_RAMFILE && f->vn->lazy; }
+int vfs_aread_ok(struct file *f) {
+    struct vnode *vn;
+    vn = f->vn;
+    return vn->type == VN_RAMFILE && vn->lazy && vn->e2 && vn->size > VFS_KEEP;
+}
+int vfs_aread(struct file *f, char *buf, int len, int *slot) {
+    struct vnode *vn;
+    int n;
+    *slot = 0 - 1;
+    sched_lock();
+    vn = f->vn;
+    if (!vn->lazy || !vn->e2 || f->pos >= VN_END(vn)) { sched_unlock(); return 0; }
+    n = ext2_aread(vn->e2, vn->e2ino, buf, f->pos, len, slot);
+    if (n > 0) f->pos = f->pos + n;
+    sched_unlock();
+    return n;
+}
+void vfs_commit_file(struct file *f) {
+    sched_lock();
+    if (f->vn->e2) ext2_commit(f->vn->e2);
+    sched_unlock();
+}
+
+// VN's LEN bytes at F's position, on the disk: the count, or -1
+static int e2_write_through(struct vnode *vn, struct file *f, char *buf, int len) {
+    int n, old;
+    if (f->flags & C4IX_O_APPEND) f->pos = vn->e2size;
+    n = ext2_pwrite(vn->e2, vn->e2ino, buf, f->pos, len);
+    if (n < 0) return 0 - 1;
+    f->pos = f->pos + n;
+    if (f->pos > vn->e2size) {
+        old = vn->size;
+        vn->e2size = f->pos;
+        vn->size = C4OFF_WORD(vn->e2size);
+        vfs_lazybytes = vfs_lazybytes + vn->size - old;
+    }
+    vfs_clock = vfs_clock + 1;
+    vn->mtime = vfs_clock;
+    vn->sig = 0;
+    if (!vfs_nocommit) ext2_commit(vn->e2);
+    return n;
+}
+// VN, a disk's file in RAM, written to the disk and its RAM let go of:
+// the disk's from now on. 0, or -1 (it stays the RAM's)
+static int e2_spill(struct vnode *vn) {
+    if (!vn->e2 || vn->lazy) return 0;
+    if (ext2_write(vn->e2, vn->e2ino, vn->data, vn->size) < 0) return 0 - 1;
+    ext2_commit(vn->e2);
+    vn->e2dirty = 0;
+    vn->e2size = vn->size;
+    vn->backed = 1;
+    vn_drop(vn);
+    return 0;
 }
 
 int vfs_write(struct file *f, char *buf, int len) {
@@ -1285,7 +1811,9 @@ int vfs_write(struct file *f, char *buf, int len) {
         return len;
     }
     if (vn->type == VN_HOSTFILE) { sched_unlock(); return -1; }  // no write()
+    if (vn->type == VN_SOCK) { sched_unlock(); return net_write(vn->host, buf, len); }   // TCP's (sys_write waits for room)
     if (vn->type == VN_DIR || vn->type == VN_PROC) { sched_unlock(); return -1; }
+    if (vn->type == VN_NULL) { sched_unlock(); return len; }
 
     if (vn->type == VN_PIPE) {
         // Compact first: a drained pipe reuses its buffer instead of
@@ -1300,16 +1828,32 @@ int vfs_write(struct file *f, char *buf, int len) {
         return len;
     }
 
+    // A disk's file not in RAM is written where it is (e2_write_through)
+    if (vn->e2 && vn->lazy) { i = e2_write_through(vn, f, buf, len); sched_unlock(); return i; }
     // RAM file: write at the description's position, extending as
     // needed, or at the end for O_APPEND.
     if (vn->lazy && !vfs_fill(vn)) { sched_unlock(); return -1; }
     if (vn->backed) vn_unback(vn);
     if (f->flags & C4IX_O_APPEND) f->pos = vn->size;
-    end = f->pos + len;
+    // a RAM file's bytes are a word's worth at most (lseek64 can go past
+    // 2 GB on a 32-bit build)
+    if (sizeof(int) == 4 && f->pos > 0x7FFFFFFF - len) { sched_unlock(); return -1; }
+    i = (int)f->pos;
+    end = i + len;
+    // a disk's file past E2_SPILL: the disk's from here on. Where it cannot
+    // be written out (the disk is full) the write fails: held on in RAM, it
+    // would fail again at the close, and only the log would know
+    if (vn->e2 && end > E2_SPILL) {
+        i = e2_spill(vn) < 0 ? 0 - 1 : e2_write_through(vn, f, buf, len);
+        sched_unlock();
+        return i;
+    }
+    // one held in RAM grows only as far as the disk has room for it
+    if (vn->e2 && end > vn->size && !ext2_room(vn->e2, vn->e2ino, end)) { sched_unlock(); return -1; }
     if (!vn_grow(vn, end)) { sched_unlock(); return -1; }
     // past the end (lseek): the gap reads as zeros, whatever a truncate left in the buffer
-    if (f->pos > vn->size) memset(vn->data + vn->size, 0, f->pos - vn->size);
-    memcpy(vn->data + f->pos, buf, len);
+    if (i > vn->size) memset(vn->data + vn->size, 0, i - vn->size);
+    memcpy(vn->data + i, buf, len);
     vfs_touch(vn);
     f->pos = end;
     if (end > vn->size) vn->size = end;
@@ -1353,29 +1897,37 @@ static struct file *file_alloc(struct vnode *vn, int flags) {
     return f;
 }
 
-static void file_unref(struct file *f) {
+// the description's last reference gone: 0, or -1 when its file, a
+// disk's, could not be written back (the disk full): it stays in RAM,
+// changed, for a sync or umount to try again
+static int file_unref(struct file *f) {
+    int r;
+    r = 0;
     sched_lock();
     --f->refs;
-    if (f->refs > 0) { sched_unlock(); return; }
+    if (f->refs > 0) { sched_unlock(); return 0; }
     if ((f->flags & 3) != C4IX_O_RDONLY) {
         --f->vn->writers;
         sched_wake = 1;
         if (!f->vn->writers && f->vn->type == VN_PIPE) sched_pipewake(f->vn);
+        if (!f->vn->writers && f->vn->e2dirty) r = e2_flush(f->vn);   // on a disk: written back
     }
     vn_release(f->vn);
     sl4b_free(file_cache, (char *)f);
     sched_unlock();
+    return r;
 }
 
 // ---- per-task descriptor tables ----
 
 struct file *fd_get(struct task *t, int fd) {
     if (fd < 0 || fd >= FD_MAX) return 0;
-    return (struct file *)t->fds[fd];
+    return (struct file *)FDT(t)->fds[fd];
 }
 
 int fd_install(struct task *t, struct file *f) {
     int fd;
+    t = FDT(t);
     sched_lock();
     fd = 0;
     while (fd < FD_MAX) {
@@ -1401,13 +1953,15 @@ int fd_open_vnode(struct task *t, struct vnode *vn, int flags) {
 
 int fd_close(struct task *t, int fd) {
     struct file *f;
+    int r;
+    t = FDT(t);
     sched_lock();
     if (!(f = fd_get(t, fd))) { sched_unlock(); return -1; }
     t->fds[fd] = 0;
     t->fdcloexec[fd] = 0;
-    file_unref(f);
+    r = file_unref(f);      // -1: closed, but its disk could not take it
     sched_unlock();
-    return 0;
+    return r;
 }
 
 // Point newfd at oldfd's description: same flags, same position.
@@ -1430,6 +1984,8 @@ int fd_dup2(struct task *t, int oldfd, int newfd) {
 // (SYS_FDGIVE). Counted before what newfd was is closed, which may be it.
 int fd_give(struct task *from, int oldfd, struct task *to, int newfd) {
     struct file *f;
+    from = FDT(from);
+    to = FDT(to);
     sched_lock();
     if (!(f = fd_get(from, oldfd)) || newfd < 0 || newfd >= FD_MAX) { sched_unlock(); return -1; }
     ++f->refs;
@@ -1456,6 +2012,7 @@ void fd_init_console(struct task *t) {
 void fd_clone(struct task *dst, struct task *src) {
     struct file *f;
     int fd;
+    src = FDT(src);
     sched_lock();
     fd = 0;
     while (fd < FD_MAX) {
@@ -1474,6 +2031,7 @@ void fd_clone(struct task *dst, struct task *src) {
 void fd_clone_all(struct task *dst, struct task *src) {
     struct file *f;
     int fd;
+    src = FDT(src);
     sched_lock();
     fd = 0;
     while (fd < FD_MAX) {
@@ -1490,6 +2048,7 @@ void fd_clone_all(struct task *dst, struct task *src) {
 
 void fd_close_on_exec(struct task *t) {
     int fd;
+    t = FDT(t);
     sched_lock();
     fd = 0;
     while (fd < FD_MAX) {
@@ -1501,6 +2060,7 @@ void fd_close_on_exec(struct task *t) {
 
 void fd_closeall(struct task *t) {
     int fd;
+    if (t->tflags & TF_THREAD) return;    // its leader's, closed with the leader
     sched_lock();
     fd = 0;
     while (fd < FD_MAX) {

@@ -325,8 +325,8 @@ cp src/c4ke/include/service.h $DISK/
 # ---- C4IX and its userland ------------------------------------------
 # modules compiled by 32-bit c4lc (its own preprocessor), linked by
 # the 32-bit c4rlink; userland links against libc4ix
-C4IX_MODS="boot console va host sl4b task sched vfs sys c4ke loader mmu init"
-C4IX_USER="hello uhello echo wc cat sh ps bench cycles ls mkdir top spin pin nice fmt gui b4ke cc dmesg free"
+C4IX_MODS="boot console va host sl4b task sched vfs sys c4ke loader mmu blk ext2 net init"
+C4IX_USER="hello uhello echo wc cat sh ps bench cycles ls mkdir top spin pin nice fmt gui b4ke cc dmesg free mount umount df cp mkfs chmod shutdown reboot install ping ifconfig nc netstat httpd hload nslookup threadtest"
 # userland that also links libarc (gzip and tar): the root archive's unpacker
 C4IX_ARC_USER="tar gunzip crc32 splash persist"
 # c4sp arena, in cells. 8000000 was a guess with no measurement behind
@@ -437,7 +437,7 @@ if [ ! -f $OUT/c4ix32.c4r ] || [ ! -f $PB/c4ix.c4r ] || \
     # all of it, so its code is loaded once and shared by every task.
     # fp.c (printf's %f, strtod) and math.c are the units that say double.
     step "C4IX's libc:"
-    for m in string stdlib stdio unix fp math; do
+    for m in string stdlib stdio unix fp math net netdb posix; do
         item $m
         lc32 -c $C4IX_CELLS -O $G -fno-builtin -fpic -c -I src/c4ix/libc/include -I src/c4ix/libc src/c4ix/libc/$m.c .c4bb_ix_libc_$m.c4o > /dev/null
         keep .c4bb_ix_libc_$m.c4o libc/$m.c4o
@@ -445,13 +445,13 @@ if [ ! -f $OUT/c4ix32.c4r ] || [ ! -f $PB/c4ix.c4r ] || \
     lc32 -c $C4IX_CELLS -O $G -fpic -c src/c4ix/libc/opcodes.c .c4bb_ix_libc_opcodes.c4o > /dev/null
     lc32 -c $C4IX_CELLS -O $G -fpic -c -I src/c4ix/include src/c4ix/lib/libc4ix.c .c4bb_ix_libc_u.c4o > /dev/null
     ./c4rlink32 -r .c4bb_ix_libc_string.c4o .c4bb_ix_libc_stdlib.c4o .c4bb_ix_libc_stdio.c4o .c4bb_ix_libc_unix.c4o \
-        .c4bb_ix_libc_fp.c4o .c4bb_ix_libc_math.c4o .c4bb_ix_libc_opcodes.c4o .c4bb_ix_libc_u.c4o -o .c4bb_lib/libc.c4s > /dev/null
+        .c4bb_ix_libc_fp.c4o .c4bb_ix_libc_math.c4o .c4bb_ix_libc_net.c4o .c4bb_ix_libc_netdb.c4o .c4bb_ix_libc_posix.c4o .c4bb_ix_libc_opcodes.c4o .c4bb_ix_libc_u.c4o -o .c4bb_lib/libc.c4s > /dev/null
     echo
     keep .c4bb_ix_libc_opcodes.c4o libc/opcodes.c4o
     keep .c4bb_ix_libc_u.c4o libc/libc4ix.c4o
     keep .c4bb_lib/libc.c4s lib/libc.c4s
     cp .c4bb_lib/libc.c4s $DISK/c4ix-libc.c4s
-    say "libc's tests: libctest, pictest, unixtest"
+    say "libc's tests: libctest, pictest, unixtest, pthreadtest, nettest"
     # libctest exercises it (libjs/tests/test-libjs.sh compares its output)
     lc32 -c $C4IX_CELLS -O $G -fno-builtin -c -I src/c4ix/libc/include src/c4ix/libc/tests/libctest.c .c4bb_ix_u.c4o > /dev/null
     ./c4rlink32 .c4bb_ix_u.c4o -l .c4bb_lib/libc.c4s -o $DISK/c4ix-libctest.c4r > /dev/null
@@ -467,6 +467,16 @@ if [ ! -f $OUT/c4ix32.c4r ] || [ ! -f $PB/c4ix.c4r ] || \
     ./c4rlink32 .c4bb_ix_u.c4o -l .c4bb_lib/libc.c4s -o $DISK/c4ix-unixtest.c4r > /dev/null
     keep .c4bb_ix_u.c4o libc/unixtest.c4o
     keep $DISK/c4ix-unixtest.c4r bin/c4ix-unixtest.c4r
+    # nettest: BSD sockets over loopback, and the names (N5, docs/c4pc-network.md)
+    lc32 -c $C4IX_CELLS -O $G -fno-builtin -c -I src/c4ix/libc/include src/c4ix/libc/tests/nettest.c .c4bb_ix_u.c4o > /dev/null
+    ./c4rlink32 .c4bb_ix_u.c4o -l .c4bb_lib/libc.c4s -o $DISK/c4ix-nettest.c4r > /dev/null
+    keep .c4bb_ix_u.c4o libc/nettest.c4o
+    keep $DISK/c4ix-nettest.c4r bin/c4ix-nettest.c4r
+    # pthreadtest: pthread.h, errno per thread, FILEs from four threads (docs/c4ix-threads.md)
+    lc32 -c $C4IX_CELLS -O $G -fno-builtin -c -I src/c4ix/libc/include src/c4ix/libc/tests/pthreadtest.c .c4bb_ix_u.c4o > /dev/null
+    ./c4rlink32 .c4bb_ix_u.c4o -l .c4bb_lib/libc.c4s -o $DISK/c4ix-pthreadtest.c4r > /dev/null
+    keep .c4bb_ix_u.c4o libc/pthreadtest.c4o
+    keep $DISK/c4ix-pthreadtest.c4r bin/c4ix-pthreadtest.c4r
     step "C4IX's programs:"
     for u in $C4IX_USER; do
         item $u
@@ -499,7 +509,7 @@ if [ ! -f $OUT/c4ix32.c4r ] || [ ! -f $PB/c4ix.c4r ] || \
     dobjs=""
     step "C4IX's desktop:"
     # (the C4IX shell's own, then the window kit's, src/winkit, which grin shares)
-    for m in shell tools host term files taskmgr apps edit hl explore wall draw ui wmcore dialog look95 look31 textgrid savers calc notepad clock; do
+    for m in shell tools host term files taskmgr apps edit hl explore wall machines draw ui wmcore dialog look95 look31 textgrid savers calc notepad clock; do
         item $m
         src=src/c4ix/user/desktop/$m.c
         [ -f $src ] || src=src/winkit/$m.c
@@ -537,6 +547,11 @@ if [ ! -f $OUT/c4ix32.c4r ] || [ ! -f $PB/c4ix.c4r ] || \
 else
     say "C4IX is up to date"
 fi
+# Busybox's network applets (docs/busybox-port.md), beside C4IX's own
+# tools: /bin/busybox, and the applets' names in /usr/busybox/bin.
+# tools/bb-build.sh compiles them again only when they changed, and links
+# them against the libc kept above
+C4LC32=$C4LC32 G=$G tools/bb-build.sh 32 $PB/lib/libc.c4s $DISK/c4ix-busybox.c4r $OUT/build-busybox
 
 # The games (games/README.md): each one checked out links itself for C4IX
 # here, from the objects its c4.mk made, against the libc kept from the
@@ -895,10 +910,10 @@ fi
 [ -f $OUT/libc4ix32.c4l ] && cp $OUT/libc4ix32.c4l $ROOT/usr/lib/libc4ix.c4l
 [ -f $OUT/libarc32.c4l ] && cp $OUT/libarc32.c4l $ROOT/usr/lib/libarc.c4l
 cp src/c4ix/include/*.h src/c4ix/include/*.c libjs/guest/gui.h libjs/guest/gui.c libjs/guest/snd.h libjs/guest/snd.c $ROOT/usr/include/
-# libc's headers, for -fno-builtin -I /usr/include/libc
-mkdir -p $ROOT/usr/include/libc/sys
-cp src/c4ix/libc/include/*.h $ROOT/usr/include/libc/
-cp src/c4ix/libc/include/sys/*.h $ROOT/usr/include/libc/sys/
+# libc's headers with their directories (sys/, netinet/, arpa/), for
+# -fno-builtin -I /usr/include/libc
+mkdir -p $ROOT/usr/include/libc
+cp -r src/c4ix/libc/include/. $ROOT/usr/include/libc/
 mkdir -p $ROOT/build/bin
 cp -r $PB/. $ROOT/build/
 # src/c4cc/BUILD.B4K's: built by c4cc above, as they are inside C4IX
@@ -1076,6 +1091,14 @@ $CC -o $ROOTDISK/save.c4r $U0 include/c4bb.h $BIN/save.c > /dev/null
 cp c4ix-src.tar $ROOTDISK/ 2>/dev/null || true
 [ -f c4sc32-fused.c4r ] && cp c4sc32-fused.c4r $ROOTDISK/c4sc.c4r
 cp $BIN/c4ix.b4k $ROOTDISK/
+# Every module c4ix.b4k links, or C4KE cannot see what it builds from:
+# mmu.c was missing from the developer manifest from the MMU's arrival
+# until 2026-11-27.
+for o in $(sed -n 's/^LIST c4ix\.objs //p' $BIN/c4ix.b4k); do
+    f=src/c4ix/${o%.c4o}.c
+    grep -q "^[[:space:]]*${f##*/}: $f\$" src/c4bb/fs/c4ke-dev.vfs.txt ||
+        { echo "c4bb: $f (c4ix.b4k's) is not in src/c4bb/fs/c4ke-dev.vfs.txt" >&2; exit 1; }
+done
 cat src/c4bb/fs/c4ke.vfs.txt src/c4bb/fs/c4ke-dev.vfs.txt > $ROOTDISK/c4ke.vfs.txt
 (cd $ROOTDISK && find . -type f -not -name manifest.json | sed 's|^\./||') | \
     awk 'BEGIN{printf "["} NR>1{printf ","} {printf "\"%s\"", $0} END{print "]"}' > $ROOTDISK/manifest.json

@@ -1,0 +1,4 @@
+;;   tree: folded 57 - inlined 0 - spliced 0 ( 0 with an exit label) - dropped 28 functions
+;; c4opt: 735 -> 647 instructions in 2 rounds
+;;   fold 54  mul->shl 2  adj0 0  jmp-next 0  threaded 17  dead 1  tail 0  fused 0
+;; c4lc: third_party/busybox/networking/nc.c - 32027 bytes - src/c4bb/images/build-busybox/networking_nc.c4o

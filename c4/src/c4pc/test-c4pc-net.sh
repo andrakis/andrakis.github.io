@@ -1,0 +1,146 @@
+#!/bin/bash
+# test-c4pc-net.sh -- the network between the hypervisor's machines
+# (docs/c4pc-network.md, make test-c4pc-net), in QEMU as the hypervisor's
+# own checks run: c4pc.elf --hv with KVM, VM 0 (the control C4IX, at its
+# text console on COM1) and two guests, a and b, C4IX at their text
+# consoles from the ISO's /vm/images, their consoles on COM1 as "vm1 a:"
+# and "vm2 b:" lines. Driven over COM1 (qser.py):
+#   - each machine's card (ifconfig): 10.4.0.1, .2 and .3
+#   - ping: VM 0 to a, a to b, b to VM 0 (by name), b to itself (loopback),
+#     and to an address nobody has (no replies, the ARP unanswered)
+#   - TCP: VM 0 sends b a line (b's nc -l, VM 0's nc through a pipe); a
+#     port nobody listens on refused; a file there and back (b's
+#     nc -l -e cat echoes VM 0's /bin/sh into its /got: the CRCs the same);
+#     b's shell given to VM 0 (nc -l -e sh: ifconfig run there, its output
+#     here); a connection round inside VM 0 (localhost), then netstat; a
+#     and b talking (lines typed at each, nc -w 4 ending them; nc's waits
+#     are upoll's: the console, a pipe, the connection)
+#   - httpd on b (-d: in the background): its / listed, a directory's /
+#     added, a 404, /bin/sh to VM 0 twice at once (one task, its connections
+#     polled: the same bytes), a HEAD typed at a's nc
+#   - UDP: b listening (nc -u -l 7000), VM 0 sends it a line through a
+#     pipe, a talks to it (nc -u b 7000, lines typed at a), b answers a
+# Needs c4pc.elf, c4pc.iso, .c4pc/kernel/c4ix32.c4r and .c4pc/disk.tar
+# (make c4pc.iso), and QEMU with KVM (~/opt/pctools: qemu-system-x86_64).
+#   QEMU=path    the emulator   SMP=N   the PC's processors (default 4:
+#                the guests on processors of their own)
+set -u
+cd "$(dirname "$0")/../.."
+[ -f ~/opt/pctools/env.sh ] && . ~/opt/pctools/env.sh
+Q=${QEMU:-$(command -v qemu-system-x86_64 || echo ~/opt/pctools/bin/qemu-system-x86_64)}
+W=.c4pc/net; mkdir -p $W
+fail=0
+ok () { echo "  ok    $*"; }
+bad () { echo "  FAIL  $*"; fail=1; }
+for f in c4pc.elf c4pc.iso .c4pc/kernel/c4ix32.c4r .c4pc/disk.tar; do
+  [ -f $f ] || { echo "test-c4pc-net: $f is not built (make c4pc.iso)"; exit 1; }
+done
+if [ ! -x "$Q" ] || [ ! -w /dev/kvm ]; then echo "  skip  the network in QEMU (no qemu-system-x86_64 with KVM)"; exit 0; fi
+accel="-accel kvm -cpu host"
+rm -f $W/hd.img $W/ser.sock $W/s.txt; truncate -s 512M $W/hd.img
+timeout 600 "$Q" $accel -smp ${SMP:-4} -m 2048 -machine pc,vmport=off -display none -no-reboot \
+  -serial unix:$W/ser.sock,server=on,wait=off \
+  -drive file=$W/hd.img,format=raw,if=ide,index=0 -drive file=c4pc.iso,media=cdrom,if=ide,index=2 \
+  -kernel c4pc.elf -append "--hv --mmu --no-store --gui 1024x768 -- --no-top" \
+  -initrd ".c4pc/kernel/c4ix32.c4r,.c4pc/disk.tar drive" 2> $W/qemu.err &
+q=$!
+QSER_T=60 python3 src/c4pc/qser.py $W/ser.sock $W/s.txt "expect:c4ix-sh" "sleep:2" \
+  "send:mount cdrom\\n" "sleep:1" "send:mkfs hd0\\n" "sleep:2" "send:mkdir /vm\\n" "send:mount hd0 /vm\\n" "sleep:1" \
+  "send:vm create a 0 0 c4ix-text\\n" "expect:vm up a starts it" "send:vm create b 0 0 c4ix-text\\n" "expect:vm up b starts it" \
+  "send:vm up a\\n" "expect:vm1 a: c4ix-sh" "send:vm up b\\n" "expect:vm2 b: c4ix-sh" "sleep:1" \
+  "send:ifconfig\\n" "expect:RX packets" \
+  "send:vm send a ifconfig\\n" "expect:vm1 a:         RX packets" \
+  "send:vm send b ifconfig\\n" "expect:vm2 b:         RX packets" \
+  "send:ping -c 3 a\\n" "expect:rtt min" \
+  "send:vm send a ping -c 3 b\\n" "expect:vm1 a: rtt min" \
+  "send:vm send a busybox ping -c 2 10.4.0.3\\n" "expect:vm1 a: round-trip min" \
+  "send:vm send b ping -c 3 control\\n" "expect:vm2 b: rtt min" \
+  "send:vm send b ping -c 2 localhost\\n" "expect:vm2 b: rtt min" \
+  "send:ping -c 2 -W 500 10.4.0.99\\n" "expect:packet loss" \
+  "send:vm send b nc -l 7100\\n" "expect:vm2 b: nc: listening on TCP port 7100" \
+  "send:echo hello over tcp | nc b 7100\\n" "expect:vm2 b: hello over tcp" "sleep:1" \
+  "send:nc b 7999\\n" "expect:connection refused" \
+  "send:vm send b nc -l -e cat 7102\\n" "expect:vm2 b: nc: listening on TCP port 7102" \
+  "send:nc b 7102 < /bin/sh > /got\\n" "send:crc32 /bin/sh /got\\n" \
+  "send:vm send b echo after-bulk\\n" "expect:vm2 b: after-bulk" \
+  "send:vm send b nc -l -e sh 2323\\n" "expect:vm2 b: nc: listening on TCP port 2323" \
+  "send:echo ifconfig | nc b 2323\\n" "expect:inet 10.4.0.3" "sleep:2" \
+  "send:nc -l 7104 &\\n" "sleep:1" "send:echo looped back over tcp | nc localhost 7104\\n" \
+  "expect:connection from 127.0.0.1" "sleep:1" "send:netstat\\n" "expect:resets sent" "sleep:1" \
+  "send:vm send b nc -l -w 4 7101\\n" "expect:vm2 b: nc: listening on TCP port 7101" \
+  "send:vm send a nc -w 4 b 7101\\n" "expect:vm2 b: nc: connection from 10.4.0.2" \
+  "send:vm send a tcp typed at a\\n" "expect:vm2 b: tcp typed at a" \
+  "send:vm send b tcp typed at b\\n" "expect:vm1 a: tcp typed at b" "sleep:6" \
+  "send:vm send a echo a-free\\n" "expect:vm1 a: a-free" "send:vm send b echo b-free\\n" "expect:vm2 b: b-free" \
+  "send:vm send b httpd -d /\\n" "expect:vm2 b: httpd: serving / on TCP port 80" "sleep:1" \
+  "send:echo GET / HTTP/1.0 | nc b 80\\n" "expect:</ul>" "sleep:1" \
+  "send:echo GET /bin HTTP/1.0 | nc b 80\\n" "expect:Location: /bin/" "sleep:1" \
+  "send:echo GET /bin/ HTTP/1.0 | nc b 80\\n" "expect:</ul>" "sleep:1" \
+  "send:echo GET /nope HTTP/1.0 | nc b 80\\n" "expect:404 Not Found</h1>" "sleep:1" \
+  "send:echo GET /bin/sh HTTP/1.0 | nc b 80 > /web1 &\\n" "send:echo GET /bin/sh HTTP/1.0 | nc b 80 > /web2\\n" "sleep:2" \
+  "send:wait\\n" "send:crc32 /web1 /web2\\n" "sleep:1" \
+  "send:vm send a nc b 80\\n" "sleep:1" "send:vm send a HEAD /bin/sh HTTP/1.0\\n" "send:vm send a\\n" \
+  "expect:vm1 a: Content-Length: " "sleep:1" "send:vm send a echo a-done\\n" "expect:vm1 a: a-done" \
+  "send:vm send b nc -u -l 7000\\n" "expect:vm2 b: nc: listening" \
+  "send:echo hello from control | nc -u b 7000\\n" "expect:vm2 b: hello from control" \
+  "send:vm send a nc -u b 7000\\n" "sleep:2" "send:vm send a hello from a\\n" "expect:vm2 b: hello from a" \
+  "send:vm send b hi from b\\n" "expect:vm1 a: hi from b" "sleep:1" \
+  "send:ifconfig\\n" "expect:sockets open" "sleep:1" \
+  "send:shutdown\\n" "sleep:30" > $W/qser.out
+st=$?
+kill $q 2> /dev/null; wait $q 2> /dev/null
+cat $W/qser.out
+tr -d '\r' < $W/s.txt > $W/s.lf
+L=$W/s.lf
+[ $st = 0 ] && ok "every step's answer came" || bad "a step's answer never came (qser: $(cat $W/qser.out))"
+has () { grep -qaF -- "$2" $L && ok "$1" || bad "$1 ('$2')"; }
+# ... at the start of a line: VM 0's own output, not a guest's
+own () { grep -qa -- "^$2" $L && ok "$1" || bad "$1 ('$2')"; }
+own "VM 0's card: 10.4.0.1" "        inet 10.4.0.1  netmask 255.255.255.0"
+has "a's card: 10.4.0.2" "vm1 a:         inet 10.4.0.2"
+has "b's card: 10.4.0.3" "vm2 b:         inet 10.4.0.3"
+has "the kernel found the card" "vm1 a: net0: c4net, MAC 52:54:00:c4:00:01, 10.4.0.2/24"
+own "VM 0 pings a: 3 replies" "3 packets transmitted, 3 received, 0% packet loss"
+has "a pings b: 3 replies" "vm1 a: 3 packets transmitted, 3 received, 0% packet loss"
+has "a's busybox ping reaches b: 2 replies" "vm1 a: 2 packets transmitted, 2 packets received, 0% packet loss"
+has "b pings VM 0 by its name: 3 replies" "vm2 b: 3 packets transmitted, 3 received, 0% packet loss"
+has "b pings itself (loopback)" "vm2 b: 2 packets transmitted, 2 received, 0% packet loss"
+own "nobody at 10.4.0.99: no replies" "2 packets transmitted, 0 received, 100% packet loss"
+has "the replies came from b" "vm1 a: 64 bytes from 10.4.0.3: icmp_seq=3 ttl=64"
+has "TCP: VM 0 to b through a pipe" "vm2 b: hello over tcp"
+has "TCP: b took the connection from VM 0" "vm2 b: nc: connection from 10.4.0.1"
+own "TCP: nobody on b's port 7999, refused" "nc: b port 7999: connection refused"
+# crc32's "CRC SIZE NAME" lines for /bin/sh and the copy that went to b and back
+c1=$(grep -aE "^[0-9a-f]{8} [0-9]+ /bin/sh$" $L | tail -1 | cut -d' ' -f1,2)
+c2=$(grep -aE "^[0-9a-f]{8} [0-9]+ /got$" $L | tail -1 | cut -d' ' -f1,2)
+[ -n "$c1" ] && [ "$c1" = "$c2" ] && ok "TCP: /bin/sh to b and back, the same (crc32 and size $c1)" || bad "TCP: the copy to b and back differs ('$c1' and '$c2')"
+own "TCP: b's shell, run from VM 0 (its ifconfig here)" "        inet 10.4.0.3  netmask"
+own "TCP: round inside VM 0 (localhost)" "looped back over tcp"
+own "netstat: the connection closing (TIME_WAIT)" "tcp .*TIME_WAIT"
+has "TCP: a to b, typed at a" "vm2 b: tcp typed at a"
+has "TCP: b answers a" "vm1 a: tcp typed at b"
+has "TCP: nc -w ended the talk" "vm1 a: a-free"
+grep -aE "^tcp: [0-9]+ segments" $L | tail -1 | sed 's/^/        VM 0 /'
+own "httpd: the answer's head" "HTTP/1.0 200 OK"
+own "httpd: b's / listed" '<li><a href="bin/">bin/</a></li>'
+has "httpd: b says what it served" "vm2 b: 10.4.0.1 GET / 200"
+own "httpd: a directory without its /, sent there" "Location: /bin/"
+own "httpd: /bin/ listed" '<li><a href="sh">sh</a></li>'
+own "httpd: a file nobody has" "<html><body><h1>404 Not Found</h1></body></html>"
+# /bin/sh to VM 0 twice at once (two connections, polled by the one httpd): the same bytes
+c3=$(grep -aE "^[0-9a-f]{8} [0-9]+ /web1$" $L | tail -1 | cut -d' ' -f1,2)
+c4=$(grep -aE "^[0-9a-f]{8} [0-9]+ /web2$" $L | tail -1 | cut -d' ' -f1,2)
+[ -n "$c3" ] && [ "$c3" = "$c4" ] && ok "httpd: /bin/sh twice at once, the same (crc32 and size $c4)" || bad "httpd: the two copies differ ('$c3' and '$c4')"
+[ "$(grep -ac "vm2 b: 10.4.0.1 GET /bin/sh 200" $L)" -ge 2 ] && ok "httpd: both served" || bad "httpd: not both served"
+has "httpd: a's HEAD, typed at its nc" "vm2 b: 10.4.0.2 HEAD /bin/sh 200"
+has "httpd: its length, at a" "vm1 a: Content-Length: "
+has "UDP: VM 0 to b through a pipe" "vm2 b: hello from control"
+has "UDP: a to b, typed at a" "vm2 b: hello from a"
+has "UDP: b answers a" "vm1 a: hi from b"
+# every ping's round trip a few ms at most (the guests' naps end for a frame)
+worst=$(grep -aoE "time=[0-9]+ ms" $L | grep -oE "[0-9]+" | sort -n | tail -1)
+[ -z "$worst" ] || [ "$worst" -le 20 ] && ok "every round trip under 20 ms (the slowest ${worst:-<1} ms)" || bad "a round trip took $worst ms"
+grep -aE "rtt min|^vm[12] [ab]: rtt min" $L | sed 's/^/        /'
+grep -aqE "panic|c4ix: task [0-9]+ .*(fault|killing)" $L && { bad "a panic or a fault:"; grep -aE "panic|fault|killing" $L | head -5; }
+[ $fail = 0 ] && echo "test-c4pc-net: passed" || echo "test-c4pc-net: FAILED (the serial log: $L)"
+exit $fail

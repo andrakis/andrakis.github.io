@@ -1,0 +1,10 @@
+build-x86.manifest
+build.manifest
+c4dos.dir
+game-x86.manifest
+game.manifest
+gamecontrollerdb.txt
+startgtk_build.glade
+startgtk_build.gresource.xml
+startgtk_game.glade
+startgtk_game.gresource.xml

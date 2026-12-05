@@ -1,0 +1,8 @@
+;;   tree: folded 52 - inlined 0 - spliced 0 ( 0 with an exit label) - dropped 27 functions
+warning: passing argument 1 of strtoull discards const qualifier (in function xstrtoull_range_sfx)
+warning: passing argument 1 of strcmp discards const qualifier (in function xstrtoull_range_sfx)
+warning: passing argument 1 of strtoul discards const qualifier (in function xstrtoul_range_sfx)
+warning: passing argument 1 of strcmp discards const qualifier (in function xstrtoul_range_sfx)
+;; c4opt: 3706 -> 3379 instructions in 2 rounds
+;;   fold 204  mul->shl 0  adj0 0  jmp-next 0  threaded 0  dead 0  tail 0  fused 0
+;; c4lc: third_party/busybox/libbb/xatonum.c - 49555 bytes - src/c4bb/images/build-busybox/libbb_xatonum.c4o

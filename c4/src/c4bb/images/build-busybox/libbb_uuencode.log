@@ -1,0 +1,6 @@
+;;   tree: folded 50 - inlined 0 - spliced 0 ( 0 with an exit label) - dropped 29 functions
+warning: passing argument 1 of strlen discards const qualifier (in function read_base64)
+warning: passing argument 2 of memmove discards const qualifier (in function read_base64)
+;; c4opt: 737 -> 694 instructions in 2 rounds
+;;   fold 24  mul->shl 0  adj0 0  jmp-next 0  threaded 3  dead 1  tail 0  fused 0
+;; c4lc: third_party/busybox/libbb/uuencode.c - 31316 bytes - src/c4bb/images/build-busybox/libbb_uuencode.c4o

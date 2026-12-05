@@ -1,0 +1,12 @@
+Images.xcassets/
+startwin.editor.nib/
+startwin.game.nib/
+sw.xcodeproj/
+Build Editor for JFShadowWarrior.entitlements
+Build Editor-Info.plist
+Common.xcconfig
+JFShadowWarrior-Info.plist
+JFShadowWarrior.entitlements
+Signing.xcconfig.sample
+Version.xcconfig.sample
+c4dos.dir

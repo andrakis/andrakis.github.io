@@ -1,0 +1,5 @@
+c4dos.dir
+generateversion.cmd
+package-macos.sh
+package-win.ps1
+swdata.py

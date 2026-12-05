@@ -67,6 +67,11 @@
 (define pp:kind (lambda (t) (head t)))
 (define pp:val (lambda (t) (head (tail t))))
 (define pp:line (lambda (t) (head (tail (tail t)))))
+;; The lexer's FLAGS (c4lc-lex.lisp, lex:emit): 1 = '(' touches the
+;; identifier, or the Str is a <header>; 2 = white space before it. A
+;; token the preprocessor makes itself has none.
+(define pp:flag? (lambda (t b)
+	(if (> (length t) 3) (= (bit:and (index t 3) b) b) false)))
 
 ;; ---- the macro table ----
 
@@ -107,6 +112,26 @@
 	(begin
 		(set! pp:busy (pp:cons name pp:busy))
 		(list (pp:append expansion (list (list 'EndMac name -1))) rest))))
+;; A name met while its macro is busy is painted for good (C99 6.10.3.4p2,
+;; gcc's NO_EXPAND): flag 4 on the token. Without it, a name that went
+;; through an argument came out plain once the argument's own markers
+;; had surfaced, and the rescan of the macro it was an argument of
+;; expanded it again -- ping.c's `#define hostname (G.hostname)`, G a
+;; macro too, in xhost2sockaddr(hostname, 0). c4fc's ADJ-BLUE.
+(define pp:blue? (lambda (t) (pp:flag? t 4)))
+;; A function-like macro's name with no argument list after it stands for
+;; itself (pp:apply): it goes out once as it is, flag 8, neither busy nor
+;; painted, so a rescan that later finds a ( after it -- AP(F1, a) with
+;; #define AP(f,v) f(v), Doom's sha1.c R(...,F1,...) -- expands it. It
+;; used to be made busy and met again, which the paint above made
+;; permanent. c4fc's (APPLY) emits the name the same way.
+(define pp:once? (lambda (t) (pp:flag? t 8)))
+(define pp:plain (lambda (t) (list (pp:kind t) (pp:val t) (pp:line t))))
+(define pp:blue (lambda (t)
+	(if (> (length t) 3)
+		(+ (list (pp:kind t) (pp:val t) (pp:line t) (bit:or (index t 3) 4))
+			(tail (tail (tail (tail t)))))
+		(list (pp:kind t) (pp:val t) (pp:line t) 4))))
 
 (define pp:undef! (lambda (n)
 	(set! pp:macros (pp:undef/2 n pp:macros nil))))
@@ -160,7 +185,7 @@
 		(define rest (tail d))
 		;; function-like only when the paren touched the name (the
 		;; lexer's fourth field), never merely followed it
-		(if (if (= (length nt) 4) (= (index nt 3) 1) false)
+		(if (pp:flag? nt 1)
 			(begin
 				(define pr (pp:params (tail rest) nil))
 				(pp:define! n (head pr) (head (tail pr)) (head (tail (tail pr)))))
@@ -288,6 +313,7 @@
 	(begin
 		(define k (pp:epeek))
 		(if (if (= k 'Num) true (if (= k 'NumU) true (= k 'NumUL))) (pp:val (pp:enext))
+		(if (if (= k 'NumLL) true (= k 'NumULL)) (pp:ewide (pp:enext))
 		(if (= k 'Lparen)
 			(begin
 				(pp:enext)
@@ -295,14 +321,56 @@
 				(if (= (pp:epeek) 'Rparen) (pp:enext) nil)
 				v)
 		(if (= k 'Not) (begin (pp:enext) (if (= 0 (pp:eprimary)) 1 0))
-		(if (= k 'Sub) (begin (pp:enext) (- 0 (pp:eprimary)))
+		(if (= k 'Sub) (begin (pp:enext) (- 0 (pp:eword (pp:eprimary))))
 		(if (= k 'Id)
 			(begin
 				(define t (pp:enext))
 				(if (= (pp:val t) "defined") (pp:edefined)
 				;; any surviving identifier is an undefined macro: 0
 				0))
-		0))))))))
+		0)))))))))
+
+;; A long long literal in #if. At 32 bits the lexer makes it NumLL or
+;; NumULL, its value (LO HI). One that fits a word is that word, as in a
+;; constant expression (c4lc-parse's p:llconst); a wider one is
+;; (wide SIGN LO HI), which is unequal to every word and beyond all of
+;; them on its sign's side -- what Busybox's xatonum.h asks of ULLONG_MAX
+;; and LLONG_MAX (`#if ULONG_MAX == ULLONG_MAX`). Arithmetic on it is
+;; refused (pp:eword). At 64 bits the lexer gives a word, and none of
+;; this is met. c4fc's #if takes the low word (docs/busybox-port.md).
+(define pp:ewide (lambda (t)
+	(begin
+		(define v (pp:val t))
+		(define lo (head v))
+		(define hi (head (tail v)))
+		(if (if (= (pp:kind t) 'NumLL) (= hi (if (< lo 0) -1 0)) (= hi 0)) lo
+			(list 'wide (if (= (pp:kind t) 'NumULL) 1 (if (< hi 0) -1 1)) lo hi)))))
+(define pp:wide? (lambda (v) (= (typeof v) (quote list))))
+(define pp:eword (lambda (v)
+	(if (pp:wide? v) (pp:die "#if: arithmetic on a long long constant wider than a word") v)))
+;; l OP r for the comparisons, a wide side included
+(define pp:ecmpv (lambda (k l r)
+	(if (if (pp:wide? l) false (if (pp:wide? r) false true))
+		(if (= k 'Lt) (if (< l r) 1 0)
+		(if (= k 'Gt) (if (> l r) 1 0)
+		(if (= k 'Le) (if (<= l r) 1 0)
+		(if (= k 'Ge) (if (>= l r) 1 0)
+		(if (= k 'Eq) (if (= l r) 1 0)
+		(if (= l r) 0 1))))))
+	(begin
+		(define same (if (pp:wide? l) (if (pp:wide? r)
+			(if (= (index l 2) (index r 2)) (= (index l 3) (index r 3)) false) false) false))
+		(if (= k 'Eq) (if same 1 0)
+		(if (= k 'Ne) (if same 0 1)
+		(if (if (pp:wide? l) (pp:wide? r) false)
+			(if same (if (if (= k 'Le) true (= k 'Ge)) 1 0)
+				(pp:die "#if: two different long long constants wider than a word compared"))
+		;; one side wide: it is beyond the word on its sign's side
+		(begin
+			(define lw (if (pp:wide? l) (index l 1) 0))
+			(define rw (if (pp:wide? r) (index r 1) 0))
+			(if (if (= k 'Lt) true (= k 'Le)) (if (< lw rw) 1 0)
+				(if (> lw rw) 1 0))))))))))
 
 ;; defined(X) or defined X
 (define pp:edefined (lambda ()
@@ -320,8 +388,8 @@
 (define pp:emul/2 (lambda (l)
 	(begin
 		(define k (pp:epeek))
-		(if (= k 'Mul) (begin (pp:enext) (next pp:emul/2 (* l (pp:eprimary))))
-		(if (= k 'Div) (begin (pp:enext) (next pp:emul/2 (/ l (pp:eprimary))))
+		(if (= k 'Mul) (begin (pp:enext) (next pp:emul/2 (* (pp:eword l) (pp:eword (pp:eprimary)))))
+		(if (= k 'Div) (begin (pp:enext) (next pp:emul/2 (/ (pp:eword l) (pp:eword (pp:eprimary)))))
 		l)))))
 
 (define pp:eadd (lambda ()
@@ -331,8 +399,8 @@
 (define pp:eadd/2 (lambda (l)
 	(begin
 		(define k (pp:epeek))
-		(if (= k 'Add) (begin (pp:enext) (next pp:eadd/2 (+ l (pp:emul))))
-		(if (= k 'Sub) (begin (pp:enext) (next pp:eadd/2 (- l (pp:emul))))
+		(if (= k 'Add) (begin (pp:enext) (next pp:eadd/2 (+ (pp:eword l) (pp:eword (pp:emul)))))
+		(if (= k 'Sub) (begin (pp:enext) (next pp:eadd/2 (- (pp:eword l) (pp:eword (pp:emul)))))
 		l)))))
 
 (define pp:ecmp (lambda ()
@@ -342,13 +410,10 @@
 (define pp:ecmp/2 (lambda (l)
 	(begin
 		(define k (pp:epeek))
-		(if (= k 'Lt) (begin (pp:enext) (next pp:ecmp/2 (if (< l (pp:eadd)) 1 0)))
-		(if (= k 'Gt) (begin (pp:enext) (next pp:ecmp/2 (if (> l (pp:eadd)) 1 0)))
-		(if (= k 'Le) (begin (pp:enext) (next pp:ecmp/2 (if (<= l (pp:eadd)) 1 0)))
-		(if (= k 'Ge) (begin (pp:enext) (next pp:ecmp/2 (if (>= l (pp:eadd)) 1 0)))
-		(if (= k 'Eq) (begin (pp:enext) (next pp:ecmp/2 (if (= l (pp:eadd)) 1 0)))
-		(if (= k 'Ne) (begin (pp:enext) (next pp:ecmp/2 (if (= l (pp:eadd)) 0 1)))
-		l)))))))))
+		(if (if (= k 'Lt) true (if (= k 'Gt) true (if (= k 'Le) true
+				(if (= k 'Ge) true (if (= k 'Eq) true (= k 'Ne))))))
+			(begin (pp:enext) (next pp:ecmp/2 (pp:ecmpv k l (pp:eadd))))
+		l))))
 
 (define pp:eand (lambda ()
 	(begin
@@ -411,12 +476,16 @@
 				;; `defined X` must not expand X
 				(if (if m (= (pp:val t) "defined") false) (set! m false) nil)
 				(if (pp:after-defined? acc) (set! m false) nil)
-				(if (if m (pp:busy? (pp:val t)) false) (set! m false) nil)
+				(if (pp:blue? t) (set! m false) nil)
+				(define once (pp:once? t))
+				(if once (set! m false) nil)
+				(define bz (if m (pp:busy? (pp:val t)) false))
+				(if bz (set! m false) nil)
 				(if m
 					(begin
 						(define r (pp:apply m (tail toks) (pp:line t)))
 						(next pp:expandall (pp:append (head r) (head (tail r))) acc))
-				(next pp:expandall (tail toks) (pp:cons (pp:builtin t) acc))))
+				(next pp:expandall (tail toks) (pp:cons (if once (pp:plain t) (if bz (pp:blue t) (pp:builtin t))) acc))))
 		(next pp:expandall (tail toks) (pp:cons t acc))))))))
 
 ;; Apply macro M at the head of REST. Returns (EXPANSION REMAINDER),
@@ -438,7 +507,7 @@
 			;; so the rescan leaves it alone). This used to be an error.
 			(define rest2 (pp:settle rest))
 			(if (if (empty? rest2) true (if (= (pp:kind (head rest2)) 'Lparen) false true))
-				(pp:painted (head m) (list (list 'Id (head m) ln)) rest2)
+				(list (list (list 'Id (head m) ln 8)) rest2)
 			(begin
 				;; a variadic macro's arguments stop splitting at commas
 				;; once the named parameters are filled
@@ -484,15 +553,20 @@
 ;; Needed by stringize and paste, and by nothing else. Identifiers
 ;; and numbers are what those operators are actually used on; the
 ;; punctuation table covers the rest of what can plausibly appear
-;; inside a macro argument.
+;; inside a macro argument. Every kind lex:op makes, by the lexer's names
+;; (c4fc's SPELL rows): `[` is Brak, and was Lbrak here, so #x of a[i]
+;; spelled "ai]" -- in 38 of the games' units' assert messages -- and the compound
+;; assignments, # and ## spelled nothing.
 (define pp:optext '(
 	(Lparen "(") (Rparen ")") (Lbrace "{") (Rbrace "}")
-	(Lbrak "[") (Rbrak "]") (Semi ";") (Comma ",") (Dot ".")
+	(Brak "[") (Rbrak "]") (Semi ";") (Comma ",") (Dot ".")
 	(Arrow "->") (Assign "=") (Eq "==") (Ne "!=") (Lt "<") (Gt ">")
 	(Le "<=") (Ge ">=") (Add "+") (Sub "-") (Mul "*") (Div "/")
 	(Mod "%") (And "&") (Or "|") (Xor "^") (Not "!") (Tilde "~")
 	(Lan "&&") (Lor "||") (Shl "<<") (Shr ">>") (Inc "++")
-	(Dec "--") (Cond "?") (Colon ":")
+	(Dec "--") (Cond "?") (Colon ":") (Hash "#") (HashHash "##")
+	(AddA "+=") (SubA "-=") (MulA "*=") (DivA "/=") (ModA "%=")
+	(ShlA "<<=") (ShrA ">>=") (AndA "&=") (OrA "|=") (XorA "^=")
 	(Int "int") (Char "char") (Void "void") (If "if") (Else "else")
 	(While "while") (For "for") (Return "return") (Sizeof "sizeof")
 	(Struct "struct") (Union "union") (Enum "enum") (Static "static")
@@ -505,25 +579,56 @@
 	(if (= (head (head l)) k) (head (tail (head l)))
 	(next pp:oplook k (tail l))))))
 
+;; A literal is spelled as the source spelled it (the lexer's fifth
+;; field): a string or character constant with its quotes, a number in
+;; its own base with its suffix -- `c##ULL` of 0xfffffffff must lex as
+;; 0xfffffffffULL, and at 32 bits that number's value is a pair of words.
+;; Only a literal the preprocessor made itself (# and __LINE__,
+;; __FILE__) is spelled from its value.
 (define pp:spell (lambda (t)
+	(if (> (length t) 4) (index t 4)
 	(begin
 		(define k (pp:kind t))
 		(if (= k 'Id) (pp:val t)
 		(if (if (= k 'Num) true (if (= k 'NumU) true (= k 'NumUL))) (+ "" (pp:val t))
-		(if (= k 'Str) (pp:val t)
+		(if (= k 'Str) (pp:quote (pp:val t))
 		(begin
 			(define o (pp:oplook k pp:optext))
-			(if o o "")))))))) 
+			(if o o "")))))))))
 
-;; Spell a whole token list, space-separated where two words would
-;; otherwise run together. cpp's exact whitespace rules are subtler;
-;; this matches on the shapes that occur in practice.
+;; a string's value as a literal: in quotes, its " and \ escaped
+(define pp:quote (lambda (s)
+	(begin
+		(define buf (string:alloc (+ 2 (* 2 (length s)))))
+		(string:byte! buf 0 34)
+		(define n (pp:quote/2 s 0 buf 1))
+		(string:byte! buf n 34)
+		(string:substr buf 0 (+ n 1)))))
+(define pp:quote/2 (lambda (s i buf n)
+	(if (>= i (length s)) n
+	(begin
+		(define c (string:byte s i))
+		(if (if (= c 34) true (= c 92))
+			(begin
+				(string:byte! buf n 92)
+				(string:byte! buf (+ n 1) c)
+				(next pp:quote/2 s (+ i 1) buf (+ n 2)))
+		(begin
+			(string:byte! buf n c)
+			(next pp:quote/2 s (+ i 1) buf (+ n 1))))))))
+
+;; #x: the argument's spellings, with one space wherever the source had
+;; white space between two of its tokens and none elsewhere (C 6.10.3.2,
+;; and gcc). A literal's spelling goes in as it is, quotes and
+;; backslashes too: the string's VALUE is that text, so the escaping a
+;; written-out "...\"...\"..." would need is undone before it gets here.
 (define pp:spelllist (lambda (toks acc first)
 	(if (empty? toks) acc
 	(begin
-		(define txt (pp:spell (head toks)))
+		(define t (head toks))
+		(define txt (pp:spell t))
 		(next pp:spelllist (tail toks)
-			(if first txt (+ (+ acc " ") txt))
+			(if first txt (if (pp:flag? t 2) (+ (+ acc " ") txt) (+ acc txt)))
 			false)))))
 
 ;; token ## token: splice the spellings and lex the result, which is
@@ -547,12 +652,14 @@
 				(define nx (head (tail body)))
 				(define sa (if (= (pp:kind nx) 'Id)
 					(pp:argfor (pp:val nx) params args) false))
-				(if sa
+				;; an empty argument is an empty list, which `if` takes
+				;; for false: only false says "not a parameter"
+				(if (if (= sa false) false true)
 					(next pp:subst (tail (tail body)) params args eargs
 						(pp:cons (list 'Str (pp:spelllist sa "" true)
 							(pp:line t)) acc))
 				(next pp:subst (tail body) params args eargs (pp:cons t acc))))
-		;; paste: A ## B, with either side possibly a parameter
+		;; paste: A ## B ## ..., with any operand possibly a parameter
 		(if (if (empty? (tail body)) false
 				(= (pp:kind (head (tail body))) 'HashHash))
 			(begin
@@ -572,16 +679,41 @@
 						(next pp:subst (tail rhs) params args eargs
 							(pp:revonto va (pp:cons t acc)))))
 				(begin
-					(define lt (pp:lastof (pp:one t params args) t))
-					(define rt (pp:firstof (pp:one (head rhs) params args)
-						(head rhs)))
-					(next pp:subst (tail rhs) params args eargs
-						(pp:revonto (pp:paste lt rt) acc))))))
+					(define st (pp:pasteonto acc true (pp:opnd t params args)))
+					(next pp:pastechain rhs params args eargs (head st) (head (tail st)))))))
 		(begin
 			;; ordinary parameter: the EXPANDED argument
 			(define a (if (= k 'Id) (pp:argfor (pp:val t) params eargs) false))
-			(if a (next pp:subst (tail body) params args eargs (pp:revonto a acc))
+			(if (if (= a false) false true) (next pp:subst (tail body) params args eargs (pp:revonto a acc))
 			(next pp:subst (tail body) params args eargs (pp:cons t acc)))))))))) 
+
+;; A chain of pastes, A ## B ## C (C99 6.10.3.3; Busybox's xatonum.h
+;; writes xstrto##UT##_range_sfx). Each operand is the raw argument when
+;; it is a parameter, or the token itself. The first goes out whole; each
+;; next one's first token is pasted onto the last token out, and the rest
+;; of it follows. An empty argument is a placemarker: it pastes to
+;; nothing, and an operand after it is not pasted onto what went out
+;; before the chain. c4fc's PASTE-ONTO is the same.
+(define pp:opnd (lambda (t params args)
+	(begin
+		(define a (pp:one t params args))
+		(if (= a false) (list t) a))))
+;; operand V onto ACC (reversed); PE says the left side is a placemarker.
+;; (list PE' ACC')
+(define pp:pasteonto (lambda (acc pe v)
+	(if (empty? v) (list pe acc)
+	(if pe (list false (pp:revonto v acc))
+	(list false (pp:revonto (tail v)
+		(pp:revonto (pp:paste (head acc) (head v)) (tail acc))))))))
+;; after a ##: RHS starts with its right operand
+(define pp:pastechain (lambda (rhs params args eargs pe acc)
+	(begin
+		(define st (pp:pasteonto acc pe (pp:opnd (head rhs) params args)))
+		(define more (tail rhs))
+		(if (if (empty? more) false
+				(if (= (pp:kind (head more)) 'HashHash) (if (empty? (tail more)) false true) false))
+			(next pp:pastechain (tail more) params args eargs (head st) (head (tail st)))
+			(next pp:subst more params args eargs (head (tail st)))))))
 
 ;; the argument list for a parameter token, or false
 (define pp:one (lambda (t params args)
@@ -604,7 +736,8 @@
 	(if (empty? l) acc (next pp:revonto (tail l) (pp:cons (head l) acc)))))
 
 ;; Expanded tokens carry the invocation's line so later directive
-;; splitting (and any diagnostics) stay sane.
+;; splitting (and any diagnostics) stay sane. They keep their flags and
+;; spelling: an expansion can be an argument that # or ## spells again.
 (define pp:reline (lambda (toks ln)
 	(pp:reline/2 toks ln nil)))
 (define pp:reline/2 (lambda (toks ln acc)
@@ -612,7 +745,7 @@
 	(begin
 		(define t (head toks))
 		(next pp:reline/2 (tail toks) ln
-			(pp:cons (list (pp:kind t) (pp:val t) ln) acc))))))
+			(pp:cons (+ (list (pp:kind t) (pp:val t) ln) (tail (tail (tail t)))) acc))))))
 
 ;; ---- the main walk ----
 ;;
@@ -697,7 +830,7 @@
 					(if (= (pp:kind (head ex)) 'Str) nil
 						(pp:die "#include needs \"file\" or <file>"))
 					(define hn (head ex))
-					(define angle (if (= (length hn) 4) (= (index hn 3) 1) false))
+					(define angle (pp:flag? hn 1))
 					(list (pp:include (pp:val hn) angle rest) skip))
 			;; gcc's `# 12 "f"` markers, and #line: honoured under -g, where
 			;; locations are what the source map is made of
@@ -768,13 +901,14 @@
 			(next pp:go (tail toks) skip acc)     ;; inside a dead branch
 		(if (= (pp:kind t) 'Id)
 			(begin
-				(define m (if (pp:busy? (pp:val t)) false (pp:find (pp:val t) pp:macros)))
+				(define m (if (pp:blue? t) false (if (pp:once? t) false
+					(if (pp:busy? (pp:val t)) false (pp:find (pp:val t) pp:macros)))))
 				(if m
 					(begin
 						(define r (pp:apply m (tail toks) (pp:line t)))
 						;; push the expansion back so it is rescanned
 						(next pp:go (pp:append (head r) (head (tail r))) skip acc))
-				(next pp:go (tail toks) skip (pp:cons (pp:builtin t) acc))))
+				(next pp:go (tail toks) skip (pp:cons (if (pp:once? t) (pp:plain t) (pp:builtin t)) acc))))
 		(next pp:go (tail toks) skip (pp:cons t acc))))))))))))
 
 ;; ---- entry points ----
@@ -806,7 +940,13 @@
 			;; without the lexer's Eof, which would otherwise sit inside
 			;; every expansion: `#if N == 1` read as `3 <Eof>` and stopped
 			;; (c4fc's PP-DEFINE always dropped it)
-			(pp:define! n false (pp:dropeof (lex:string v) nil) false))))))
+			;; lexed as the preprocessor lexes, so a value keeps its
+			;; spelling for # and ## (c4fc's PP-DEFINE does the same)
+			(define was lex:pp)
+			(set! lex:pp true)
+			(define vt (lex:string v))
+			(set! lex:pp was)
+			(pp:define! n false (pp:dropeof vt nil) false))))))
 (define pp:predefines (lambda (l)
 	(if (empty? l) nil
 	(begin

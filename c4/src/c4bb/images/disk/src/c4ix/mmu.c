@@ -207,18 +207,25 @@ static int mmu_kpage() {
     return p;
 }
 
+// A directory and a table are each a page of words: 1,024 entries on the
+// 32-bit word, the i386's shape, and 512 on the 64-bit (docs/c4pc-64.md),
+// where a directory's entry covers 2 MB, not 4, and the two levels 1 GB.
+// Constants either way: the compiler folds them.
+#define MMU_PTES (MMU_PAGE / sizeof(int))
+#define MMU_DSHIFT (22 - (sizeof(int) >> 3))
+
 // VA's entry in directory DIR, if it has a table for it: 0 if not. D and VA
 // are plain variables, read more than once.
-#define MMU_PTE0(d, va) (((d)[((va) >> 22) & 1023] & PTE_P) ? (int *)((d)[((va) >> 22) & 1023] & ~(MMU_PAGE - 1)) + (((va) >> 12) & 1023) : (int *)0)
+#define MMU_PTE0(d, va) (((d)[((va) >> MMU_DSHIFT) & (MMU_PTES - 1)] & PTE_P) ? (int *)((d)[((va) >> MMU_DSHIFT) & (MMU_PTES - 1)] & ~(MMU_PAGE - 1)) + (((va) >> 12) & (MMU_PTES - 1)) : (int *)0)
 
 // ... and the table itself, for a loop over its pages
-#define MMU_TBL(d, va) (((d)[((va) >> 22) & 1023] & PTE_P) ? (int *)((d)[((va) >> 22) & 1023] & ~(MMU_PAGE - 1)) : (int *)0)
+#define MMU_TBL(d, va) (((d)[((va) >> MMU_DSHIFT) & (MMU_PTES - 1)] & PTE_P) ? (int *)((d)[((va) >> MMU_DSHIFT) & (MMU_PTES - 1)] & ~(MMU_PAGE - 1)) : (int *)0)
 
 // VA's entry in directory DIR, its table made if MAKE; 0 if there is none
 static int *mmu_pte(int *dir, int va, int make) {
     int *pt;
     int pde;
-    pde = dir[(va >> 22) & 1023];
+    pde = dir[(va >> MMU_DSHIFT) & (MMU_PTES - 1)];
     if (!(pde & PTE_P)) {
         if (!make || !(pt = (int *)(dir == mmu_kdir ? mmu_kpage() : mmu_page()))) return 0;
         // Looked at again under the lock: a program's malloc takes no kernel
@@ -227,18 +234,18 @@ static int *mmu_pte(int *dir, int va, int make) {
         // what the first had written there: a block's first pages, "not
         // mapped" when they were touched.
         klock_take(mmu_ulock);
-        pde = dir[(va >> 22) & 1023];
+        pde = dir[(va >> MMU_DSHIFT) & (MMU_PTES - 1)];
         if (pde & PTE_P) {
             if (dir == mmu_kdir) { *pt = mmu_kfreepage; mmu_kfreepage = (int)pt; }
             else mmu_page_free((int)pt);
             pt = (int *)(pde & ~(MMU_PAGE - 1));
         } else {
             ++mmu_ntables;
-            dir[(va >> 22) & 1023] = (int)pt | PTE_P;
+            dir[(va >> MMU_DSHIFT) & (MMU_PTES - 1)] = (int)pt | PTE_P;
         }
         klock_drop(mmu_ulock);
     } else pt = (int *)(pde & ~(MMU_PAGE - 1));
-    return pt + ((va >> 12) & 1023);
+    return pt + ((va >> 12) & (MMU_PTES - 1));
 }
 
 // ... and where the heap has not even two pages in a run, pages put out
@@ -526,7 +533,7 @@ static void mmu_dir_free(int *d) {
     int k;
     if (!d || d == mmu_dir) return;
     k = 0;
-    while (k < 1024) {
+    while (k < MMU_PTES) {
         if (d[k] & PTE_P) {
             mmu_page_free(d[k] & ~(MMU_PAGE - 1));
             --mmu_ntables;
@@ -761,13 +768,14 @@ static int mmu_mhigh(int n);
 static int mmu_still();
 static void mmu_unstill();
 static int mmu_rerun(struct urgn *r, int raw);
+static int mmu_shootdown(int d);
 
 // Off its owner's list, out of its space, back to the heap
 static void mmu_release(struct urgn *r) {
     struct urgn **pp;
     struct fchunk *own;
     int *ring;
-    int k;
+    int k, d;
     // out of the spaces it was lent to, which forget it before they next run
     k = 0;
     while (k < 2) {
@@ -780,7 +788,14 @@ static void mmu_release(struct urgn *r) {
         while (*pp && *pp != r) pp = &(*pp)->next;
         if (*pp) *pp = r->next;
         klock_drop(mmu_ulock);
-        if (r->kind != UR_SLAB) mmu_rmap(r, 0);
+        // out of its space, and out of every other CPU's translations of
+        // that space before its frames can be anyone else's: a CPU that
+        // ran it last (or runs it now, a thread of it) keeps them until
+        // flushed, and mmu_switch does not flush a space it finds loaded
+        // (tlbtest: a block freed on CPU 0 read on CPU 1, another task's
+        // data in it, 2026-12-03)
+        d = r->dir;
+        if (r->kind != UR_SLAB) { mmu_rmap(r, 0); if (d) mmu_shootdown(d); }
     }
     // a display ring the task never detached: the host would go on
     // writing events into memory that is someone else's now
@@ -961,29 +976,56 @@ static int mmu_cls(int n) {
     return k;
 }
 
+// A page of T's chunk for a slab of blocks of 16 << K bytes. Two threads
+// of one heap may want one at once: the page is taken from the chunk
+// under mmu_ulock (a decrement), and a chunk made when the last is used
+// up is made with no lock held -- mmu_region may want the kernel's, and
+// a syscall holding that may want mmu_ulock -- and put in under it. Two
+// threads making one each keep both: the second is a chunk all the same.
 static struct urgn *mmu_newslab(struct task *t, int k) {
-    struct urgn *c, *s;
-    c = (struct urgn *)t->uchunk;
-    if (!c || !c->left) {
-        if (!(c = mmu_region(UR_CHUNK_PAGES * MMU_PAGE, UR_CHUNK))) return 0;
-        c->left = c->npages;
-        c->heap = 1;
-        mmu_give(c, t, PTE_P | PTE_U | PTE_W);
-        t->uchunk = (int)c;
+    struct urgn *c, *s, *nc;
+    int *e;
+    int pg, moved;
+    pg = 0 - 1;
+    while (pg < 0) {
+        klock_take(mmu_ulock);
+        c = (struct urgn *)t->uchunk;
+        if (c && c->left) { pg = c->npages - c->left; --c->left; }
+        klock_drop(mmu_ulock);
+        if (pg >= 0) break;
+        if (!(nc = mmu_region(UR_CHUNK_PAGES * MMU_PAGE, UR_CHUNK))) return 0;
+        nc->left = nc->npages;
+        nc->heap = 1;
+        mmu_give(nc, t, PTE_P | PTE_U | PTE_W);
+        klock_take(mmu_ulock);
+        c = (struct urgn *)t->uchunk;
+        if (!c || !c->left) t->uchunk = (int)nc;
+        klock_drop(mmu_ulock);
     }
     if (!(s = (struct urgn *)sl4b_alloc(mmu_rcache))) return 0;
     s->kind = UR_SLAB;
     s->heap = 1;
-    s->base = c->base + (c->npages - c->left) * MMU_PAGE;
-    s->va = c->va + (s->base - c->base);
+    s->va = c->va + pg * MMU_PAGE;
+    // Its frame is the chunk's page -- unless that page has moved (a
+    // chunk's pages may: mmu_move), when it is wherever the page is now,
+    // and the page list is not this slab's to write: the chunk's block
+    // goes back to the heap once all its pages have moved, and is another
+    // region's then. Written there, the slab took over a frame of
+    // libc.c4s's code, where the loader found the address of every later
+    // program's calls into it (busybox at two CPUs, 2026-12-05).
+    s->base = c->base + pg * MMU_PAGE;
+    moved = 0;
+    if (mmu_uoff && (e = MMU_PTE0(mmu_kdir, s->va)) && (*e & PTE_P) && (*e & ~(MMU_PAGE - 1)) != s->base) {
+        s->base = *e & ~(MMU_PAGE - 1);
+        moved = 1;
+    }
     s->npages = 1;
     s->owner = t;
     s->canmove = 1;
     s->size = 16 << k;
     s->nfree = MMU_PAGE / s->size;
-    --c->left;
     klock_take(mmu_ulock);
-    mmu_pg[s->base >> 12] = (int)s;
+    if (!moved) mmu_pg[s->base >> 12] = (int)s;
     if (mmu_uoff) mmu_vpg[(s->va - mmu_uoff) >> 12] = (int)s;
     s->next = (struct urgn *)t->urgns;
     t->urgns = (int)s;
@@ -1013,12 +1055,17 @@ int umem_alloc(struct task *t, int n) {
         return r->va;
     }
     k = mmu_cls(n);
-    klock_take(mmu_ulock);
-    s = (struct urgn *)t->uslab[k];
-    while (s && !s->nfree) s = s->snext;
-    klock_drop(mmu_ulock);
-    if (!s && !(s = mmu_newslab(t, k))) return 0;
-    klock_take(mmu_ulock);
+    // a slab with room, found under the lock and taken from under it: two
+    // threads of one heap may want its last block at once. A slab made
+    // when there is none (mmu_newslab) is looked in again under the lock
+    while (1) {
+        klock_take(mmu_ulock);
+        s = (struct urgn *)t->uslab[k];
+        while (s && !s->nfree) s = s->snext;
+        if (s) break;
+        klock_drop(mmu_ulock);
+        if (!mmu_newslab(t, k)) return 0;
+    }
     i = 0;
     while (i < MMU_PAGE / s->size) {
         w = s->used[i >> 5];
@@ -1054,6 +1101,26 @@ void umem_free(struct task *t, int p) {
         return;
     }
     if (r->kind == UR_BLOCK && !mmu_off(r, p)) mmu_release(r);
+}
+
+// How many bytes T's block at P holds -- its slab's block size, or a big
+// block's whole pages -- or -1 when P is not the start of a block of T's
+// heap that is in use: realloc's old size (task_urealloc)
+int umem_size(struct task *t, int p) {
+    struct urgn *r;
+    int i, n;
+    t = mmu_root(t);
+    if (!p || !(r = mmu_rgn(p)) || r->owner != t || !r->heap) return -1;
+    if (r->kind == UR_SLAB) {
+        i = mmu_off(r, p) / r->size;
+        if (i * r->size != mmu_off(r, p)) return -1;
+        klock_take(mmu_ulock);
+        n = (r->used[i >> 5] & (1 << (i & 31))) ? r->size : -1;
+        klock_drop(mmu_ulock);
+        return n;
+    }
+    if (r->kind == UR_BLOCK && !mmu_off(r, p)) return r->npages * MMU_PAGE;
+    return -1;
 }
 
 // T's heap, at its end or its execve (task_drop_image): its blocks, the
@@ -1292,9 +1359,20 @@ void mmu_cpu(int k) {
 
 static void mmu_swapinit();
 
+// Where the window of user addresses starts: 256 MB, or past memory that
+// reaches further, at the next 256 MB from its end (c4pc with all of a PC's
+// memory). The window must end by 0x80000000: addresses are ints, and the
+// kernel tells a user address by its being at or above mmu_uoff. 0: memory
+// is too big for a window above it (user addresses are physical)
+static int mmu_wbase(int memsize) {
+    if (memsize <= MMU_UWIN_BASE) return MMU_UWIN_BASE;
+    if (memsize > MMU_UWIN_LAST) return 0;
+    return (memsize + MMU_UWIN_BASE - 1) / MMU_UWIN_BASE * MMU_UWIN_BASE;
+}
+
 // At boot, before anything runs in user mode
 void mmu_init() {
-    int n;
+    int n, base;
     if (!host_has(C4IX_I_MMU)) return;
     mmu_memsize = *(int *)MMU_MEMSIZE;
     mmu_npages = mmu_memsize / MMU_PAGE;
@@ -1311,16 +1389,16 @@ void mmu_init() {
         return;
     }
     memset((char *)mmu_pg, 0, mmu_npages * sizeof(int));
-    // user addresses from 256 MB, where memory fits below them: the
+    // user addresses from 256 MB, or the next 256 MB past memory: the
     // window's books and the kernel's map of it, with tables for a 128th of
     // memory (and a page more: the block is not page-aligned)
-    if (mmu_memsize <= MMU_UWIN_BASE) {
+    if ((base = mmu_wbase(mmu_memsize))) {
         n = mmu_npages / 128;
         if (n < MMU_CHUNK) n = MMU_CHUNK;
-        if (n > MMU_WINPAGES / 1024) n = MMU_WINPAGES / 1024;
+        if (n > MMU_WINPAGES / MMU_PTES) n = MMU_WINPAGES / MMU_PTES;
         n = n + 1;
         if (!(mmu_vpg = (int *)malloc(MMU_WINPAGES * sizeof(int))) ||
-            !(mmu_vbits = (int *)malloc(MMU_WINPAGES / 8)) ||
+            !(mmu_vbits = (int *)malloc(MMU_WINPAGES / 32 * sizeof(int))) ||
             !(mmu_kdir = (int *)mmu_page()) || !mmu_kfill(n)) {
             klog("mmu: no memory for its tables; left off\n");
             return;
@@ -1333,16 +1411,16 @@ void mmu_init() {
         memset((char *)mmu_fc, 0, mmu_npages * sizeof(int));
         memset((char *)mmu_fva, 0, mmu_npages * sizeof(int));
         memset((char *)mmu_vpg, 0, MMU_WINPAGES * sizeof(int));
-        memset((char *)mmu_vbits, 0, MMU_WINPAGES / 8);
+        memset((char *)mmu_vbits, 0, MMU_WINPAGES / 32 * sizeof(int));
         mmu_vbits[0] = 1;
         mmu_vnext = 1;
-        mmu_uoff = MMU_UWIN_BASE;
+        mmu_uoff = base;
     }
     mmu_on = 1;
     klog("mmu: 4 KB pages, %d of them; each user task has a space of its own, its own pages and the shared code\n",
         mmu_npages);
     if (mmu_uoff) klog("mmu: user addresses are 256 MB from 0x%08x, none of them the kernel's or physical\n", mmu_uoff);
-    else klog("mmu: memory reaches 0x%08x: user addresses are physical ones\n", MMU_UWIN_BASE);
+    else klog("mmu: memory reaches past 0x%08x: user addresses are physical ones\n", MMU_UWIN_LAST);
     mmu_cpu(0);
     mmu_swapinit();
 }
@@ -2043,7 +2121,7 @@ static int mmu_clock(int keep, int want) {
         if (end > MMU_WINPAGES) end = MMU_WINPAGES;
         kt = 0;
         while (i < end && n < want) {
-            k = (va >> 12) & 1023;
+            k = (va >> 12) & (MMU_PTES - 1);
             if (!kt || !k) { kt = MMU_TBL(mmu_kdir, va); ut = MMU_TBL(r->dir, va); }
             mmu_hand = ++i;
             ++seen;
@@ -2667,11 +2745,11 @@ static void mmu_tables_tidy() {
     int k, hi, p, q, e, raw, nofill;
     if (!mmu_tc || !mmu_uoff) return;
     nofill = 0;
-    hi = (mmu_uoff >> 22) + (MMU_WINPAGES >> 10);
+    hi = (mmu_uoff >> MMU_DSHIFT) + MMU_WINPAGES / MMU_PTES;
     t = task_head;
     while (t) {
         if (t->privs == PRIV_USER && !t->vfparent && (d = (int *)t->mmdir)) {
-            k = mmu_uoff >> 22;
+            k = mmu_uoff >> MMU_DSHIFT;
             while (k < hi) {
                 if ((d[k] & PTE_P) && mmu_tc[(p = d[k] & ~(MMU_PAGE - 1)) >> 12]) {
                     q = mmu_tlow();

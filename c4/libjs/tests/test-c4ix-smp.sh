@@ -154,4 +154,42 @@ if echo "$out" | sed -n '/^lseek: set/,/unixtest: done/p' | cmp -s - src/c4ix/li
 else bad "unixtest: vfork, execve, waitpid, lseek, fstat, links and truncate"
      echo "$out" | sed -n '/^lseek: set/,/unixtest: done/p' | diff - src/c4ix/libc/tests/unixtest.txt | head -10; fi
 
+# BSD sockets (N5): a child echoing over loopback, poll, select, UDP, the
+# names -- nettest.txt, line by line, on N processors
+out=$(printf 'nettest\nexit\n' | c4ix 4000000000)
+if echo "$out" | sed -n '/^htons 0x1234/,/nettest: done/p' | cmp -s - src/c4ix/libc/tests/nettest.txt; then
+    ok "nettest: BSD sockets over loopback, and the names"
+else bad "nettest: BSD sockets over loopback, and the names"
+     echo "$out" | sed -n '/^htons 0x1234/,/nettest: done/p' | diff - src/c4ix/libc/tests/nettest.txt | head -10; fi
+
+# Threads (docs/c4ix-threads.md): threadtest's checks, printed by its first
+# thread after the others are joined, line by line as threadtest.txt has
+# them, and the 200 lines four threads print at once, every one whole.
+out=$(printf 'threadtest\nexit\n' | c4ix 2000000000)
+if echo "$out" | grep -a '^threadtest:' | cmp -s - src/c4ix/tests/threadtest.txt &&
+   [ "$(echo "$out" | grep -ac -E '^storm [0-3] [0-9]+ abcdefghij$')" = 200 ]; then
+    ok "threadtest: threads, a mutex, a condition, printf from four at once, group exit"
+else bad "threadtest: threads, a mutex, a condition, printf from four at once, group exit"
+     echo "$out" | grep -a '^threadtest:' | diff - src/c4ix/tests/threadtest.txt | head -10
+     echo "  storm lines whole: $(echo "$out" | grep -ac -E '^storm [0-3] [0-9]+ abcdefghij$') of 200"; fi
+
+# pthreads in libc: pthread.h's names, errno each thread's own, a FILE from
+# four threads at once (pthreadtest.txt), and the 200 lines four print at
+# once through printf, every one whole
+out=$(printf 'pthreadtest\nexit\n' | c4ix 2000000000)
+if echo "$out" | grep -a '^pthreadtest:' | cmp -s - src/c4ix/libc/tests/pthreadtest.txt &&
+   [ "$(echo "$out" | grep -ac -E '^pstorm [0-3] [0-9]+ xyz$')" = 200 ]; then
+    ok "pthreadtest: pthread.h, errno per thread, FILEs from four threads"
+else bad "pthreadtest: pthread.h, errno per thread, FILEs from four threads"
+     echo "$out" | grep -a '^pthreadtest:' | diff - src/c4ix/libc/tests/pthreadtest.txt | head -10
+     echo "  pstorm lines whole: $(echo "$out" | grep -ac -E '^pstorm [0-3] [0-9]+ xyz$') of 200"; fi
+
+# Busybox's network applets over loopback (src/tests/bbport/bbnet.sh):
+# httpd's re-exec for each connection, and the transfers, with the tasks
+# on every CPU
+if out=$(IMAGES=$IMAGES LIBJS="node libjs/cli.js $ENGINE" bash src/tests/bbport/bbnet.sh --mmu); then
+    ok "busybox: httpd to wget, nc both ways, telnet, ping, nslookup over loopback"
+else bad "busybox: httpd to wget, nc both ways, telnet, ping, nslookup over loopback"
+     echo "$out" | grep FAILED; fi
+
 if [ $fail = 0 ]; then echo "$TAG: OK"; else echo "$TAG: FAILURES"; exit 1; fi

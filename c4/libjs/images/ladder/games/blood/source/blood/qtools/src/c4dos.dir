@@ -1,0 +1,17 @@
+c4dos.dir
+crc32_asm.c
+debug4g.cpp
+error.cpp
+getopt.cpp
+gfx.cpp
+helix.cpp
+inifile.cpp
+iob.cpp
+key.cpp
+misc.cpp
+pqueue.cpp
+qheap.cpp
+qmouse.cpp
+resource.cpp
+textio.cpp
+trig.cpp

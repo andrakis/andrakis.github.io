@@ -1,0 +1,8 @@
+;;   tree: folded 49 - inlined 0 - spliced 0 ( 0 with an exit label) - dropped 29 functions
+warning: passing argument 1 of fopen discards const qualifier (in function fopen_or_warn)
+warning: passing argument 2 of fopen discards const qualifier (in function fopen_or_warn)
+warning: passing argument 1 of fopen discards const qualifier (in function fopen_for_read)
+warning: passing argument 1 of fopen discards const qualifier (in function fopen_for_write)
+;; c4opt: 120 -> 120 instructions in 1 rounds
+;;   fold 0  mul->shl 0  adj0 0  jmp-next 0  threaded 0  dead 0  tail 0  fused 0
+;; c4lc: third_party/busybox/libbb/wfopen.c - 27553 bytes - src/c4bb/images/build-busybox/libbb_wfopen.c4o

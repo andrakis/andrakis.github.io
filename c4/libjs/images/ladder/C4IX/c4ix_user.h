@@ -25,19 +25,23 @@ enum {
     SYS_VFORK = 232, SYS_EXECVE = 233, SYS_WAITPID = 234, SYS_LSEEK = 235,
     SYS_FSTAT = 236, SYS_LINK = 237, SYS_FTRUNCATE = 238, SYS_ENVIRON = 239,
     SYS_DISPLAY = 240, SYS_AFFINITY = 242, SYS_NICE = 243, SYS_IOPERM = 244, SYS_MAPFROM = 245, SYS_RELAZY = 246,
-    SYS_FDGIVE = 247
+    SYS_FDGIVE = 247, SYS_LSEEK64 = 256
 };
 // libjs's display, taken from the desktop and given back (include/display.h)
 #ifndef __C4IX_DISPLAY_H
 #define __C4IX_DISPLAY_H 1
-enum { DISP_TAKE = 0, DISP_STATE = 1, DISP_YIELD = 2, DISP_GIVE = 3, DISP_YIELDS = 1 };
+enum { DISP_TAKE = 0, DISP_STATE = 1, DISP_YIELD = 2, DISP_GIVE = 3, DISP_PARKED = 5, DISP_RESUME = 6,
+       DISP_YIELDS = 1 };
 int  udisplay(int op, int flags);
 int  udisplay_take(int flags);
 void udisplay_give();
 #endif
 // What ustat2 and ufstat fill, a word each (the kernel's ST_* record)
+// ST_SIZE_LO and ST_SIZE_HI: the size whole, 32 bits each, for a disk's
+// file past 2 GB (a kernel built with C4IX_LFS: docs/c4ix-lfs.md); ask
+// for ST_WORDS to have them
 enum { ST_TYPE = 0, ST_SIZE = 1, ST_PROG = 2, ST_MTIME = 3, ST_INO = 4,
-       ST_NLINK = 5, ST_MODE = 6, ST_DEV = 7, ST_WORDS = 8 };
+       ST_NLINK = 5, ST_MODE = 6, ST_DEV = 7, ST_SIZE_LO = 8, ST_SIZE_HI = 9, ST_WORDS = 10 };
 enum { UWNOHANG = 1 };
 // taskinfo record, in order: id, parent, state, privs, nsyscalls,
 // ntraps, cycles, then a 16-byte name
@@ -143,6 +147,9 @@ int  vfork();
 int  uexecve(char *path, char **argv, char **envp);   // -1 if it would not load
 int  uwaitpid(int pid, int *st, int opts);  // st[0] exit code, st[1] signal; 0 none yet with UWNOHANG
 int  ulseek(int fd, int off, int whence);  // RAM files only; the new position
+// a position past 2 GB: POS the offset's two words, low then high (32 bits
+// each), the new position written back there; 0, or -1 (docs/c4ix-lfs.md)
+int  ulseek64(int fd, int *pos, int whence);
 int  ustat2(char *path, int *out, int n);  // the first n words of ST_*
 int  ufstat(int fd, int *out, int n);
 int  ulink(char *path, char *newpath);     // a second name for a file
@@ -154,6 +161,22 @@ int  getpid();
 int   ustrlen(char *s);
 int   ustrcmp(char *a, char *b);
 char *ustrcpy(char *dst, char *src);   // returns just past the terminator
+// strncmp: A's first N characters against B's, 0 the same
+int   ustrncmp(char *a, char *b, int n);
+int   ustarts(char *s, char *prefix);  // 1 if S begins with PREFIX
+char *ustrcat(char *dst, char *src);   // SRC on DST's end; DST
+char *ustpcpy(char *dst, char *src);   // copied; where its terminator is, to go on from
+int   uatoi(char *s);                  // a decimal, a sign first if any; to the first non-digit
+char *uitoa(int v, char *buf);         // V in decimal into BUF (12 bytes will do); BUF
+int   utolower(int c);
+int   utoupper(int c);
+// DIR/NAME into OUT, MAX bytes at most: one slash between them (none
+// added after a DIR that ends in one, as /), none at the end; OUT may be
+// DIR. 0, or -1 if it would not fit (OUT is then "")
+int   upathjoin(char *out, int max, char *dir, char *name);
+// the file at PATH into BUF, MAX - 1 bytes at most and a 0 after them:
+// how many, or -1 if it cannot be opened (BUF is then "")
+int   uslurp(char *path, char *buf, int max);
 
 int  upadstr(char *s, int width);
 int  upadhdr(char *s, int width);   // heading for a right-aligned column
@@ -165,5 +188,23 @@ int  uputchar(int c);
 int  uputs(char *s);
 int  uprintf(char *fmt, ...);
 int  ufprintf(int fd, char *fmt, ...);
+
+// Threads (docs/c4ix-threads.md): tasks in this program's memory. A
+// thread runs FN(ARG) on a stack of STACK bytes (0: the default), and
+// ends when FN returns or it calls uthread_exit; uthread_join waits for
+// it and gives its value. The first thread's uthread_exit, an exit from
+// any, and a fault in any end them all.
+int  uthread_create(int fn, int arg, int stack);   // its id, or -1
+void uthread_exit(int v);
+int  uthread_join(int id, int *ret);
+int  uthread_self();
+// a mutex, a condition and a once are each an int, 0 to begin with
+void umutex_lock(int *m);
+int  umutex_trylock(int *m);                    // 0 taken, -1 held
+void umutex_unlock(int *m);
+void ucond_wait(int *c, int *m);
+void ucond_signal(int *c);
+void ucond_broadcast(int *c);
+void uonce(int *once, int fn);
 
 #endif // __C4IX_USER_H

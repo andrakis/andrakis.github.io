@@ -10,6 +10,7 @@ Games/Puzzles|Minesweeper|minesweeper|window
 Games/Puzzles|Pegged|pegged|window
 Games/Puzzles|Taipei|taipei|window
 Games/Text Adventures|Open Adventure|advent
+Games|Blood|blood
 Games/BSD Games|Go Fish|fish
 Games/BSD Games|Hunt the Wumpus|wump
 Games/BSD Games|Pig|pig
@@ -86,6 +87,8 @@ Games|Quake|quake
 Games|Quake (your files)|quake -home
 Games|Rise of the Triad|rott
 Games|Rise of the Triad (your files)|rottreg
+Games|Shadow Warrior|sw
+Games|Shadow Warrior (your files)|sw -home
 Games|Tyrian (your files)|tyrian --home
 Games|Wolfenstein 3D|wolf3d
 Games|Wolfenstein 3D (your files)|wolf3d6

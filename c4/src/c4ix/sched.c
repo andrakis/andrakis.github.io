@@ -44,6 +44,15 @@ static int sched_pipesready(struct task *t);
 static int sched_pipegen;       // bumped by every pipe's write and last writer's close (sched_events)
 static void sched_banner();
 static int sched_interval;   // preemption interval, 0 = none
+// A turn is also this many ms of the machine's clock at most. The slice
+// is counted in cycles, and a device's work costs the machine none: a
+// task whose time goes in a disk's commands (vm mkdisk's 1 GB, a MB a
+// write) made a few thousand cycles of kernel code a write, and so ran
+// on for seconds of the clock on one slice, the desktop and every other
+// task on its CPU waiting until it was done. The turn's start by the
+// clock, each CPU's (the trap's own __time(): nothing more is read)
+enum { SCHED_TURN_MS = 20 };
+static int sched_slice0ms[CPU_MAX];
 
 // ---- processors (docs/c4ix-smp.md S3) ----
 //
@@ -152,7 +161,34 @@ int klock_drop_slow(int *lk) {
 // a program's malloc and free reach without it (sched_trap's light path).
 int sched_bkl[2];
 int sched_lightcpu[CPU_MAX];
-static void bkl_take() { klock_spin(sched_bkl); }
+// It is taken in turns when it is wanted. A CPU that let it go took it
+// again a few instructions later, at its task's next syscall, while one
+// parked waiting for it was still being woken: so a task writing a disk
+// (vm mkdisk, a syscall after another, each holding the lock some ms)
+// had it for as long as it wrote, 30 s, and the desktop and the shells on
+// the other CPU waited all that time for theirs. So a CPU that has parked
+// on it says so here (1 + its id), and a CPU coming to take it afresh
+// while another is owed it waits until that one has had it.
+static int bkl_owed;
+// how long a CPU spins for its turn before it parks: the other's hold is a
+// syscall or two, much less than a park and a wake on both sides
+enum { BKL_OWED_SPIN = 4096 };
+static void bkl_take() {
+    int me, o, w, spin;
+    if (smp_ncpu < 2) return;
+    me = cpu_self->id + 1;
+    if (sched_bkl[0] == me) { ++sched_bkl[1]; return; }
+    spin = 0;
+    while ((w = bkl_owed) && w != me) {
+        if (++spin > BKL_OWED_SPIN) { __c4_wait((int)&bkl_owed, w); spin = 0; }
+    }
+    spin = 0;
+    while ((o = __c4_cas((int)sched_bkl, 0, me))) {
+        if (++spin > BKL_SPIN) { __c4_cas((int)&bkl_owed, 0, me); __c4_wait((int)sched_bkl, o); spin = 0; }
+    }
+    sched_bkl[1] = 1;
+    if (bkl_owed == me) { __c4_xchg((int)&bkl_owed, 0); __c4_wake((int)&bkl_owed, 0); }
+}
 // Whether this CPU holds the kernel lock: the MMU swaps only then (mmu.c)
 static void bkl_drop() { klock_let(sched_bkl); }
 
@@ -165,9 +201,9 @@ static int sched_allows(struct task *n, int k) {
     return !m || (m & (1 << k)) != 0;
 }
 
-// Is N held (mmu.c, load control)? Not with a signal to take: it runs
-// to take it.
-#define sched_held(n) (((n)->tflags & (TF_HELD | TF_SIG)) == TF_HELD)
+// Is N held (mmu.c, load control), or parked (sys.c: a game Alt+Tab put
+// in the background)? Not with a signal to take: it runs to take it.
+#define sched_held(n) (((n)->tflags & (TF_HELD | TF_PARKED)) && !((n)->tflags & TF_SIG))
 
 // Whether this CPU may run N: not while another CPU is on its stack,
 // an idle task only on its own CPU, a kernel task only on CPU 0, and a
@@ -192,6 +228,7 @@ static void smp_settle() {
 }
 
 int task_busy(struct task *t) {
+    if (t->nthreads) return 1;            // its threads are in its memory still
     if (smp_ncpu < 2) return t == sched_cur;
     return t->oncpu != 0;
 }
@@ -336,14 +373,100 @@ static void sched_wakeup(struct task *n) {
 // Whoever's time has come
 #define SCHED_DUE(now) while (sl_head && (now) - sl_head->ck_wake >= 0) sched_wakeup(sl_head)
 
+// A pipe or socket changed (sched_pipegen) on a CPU other than 0: CPU 0's
+// idle nap ends, so that its next ms looks at the poll queue (sched_tick).
+// The nap was IDLE_NAP_LONG, 100 ms, with nobody reading the console: a
+// poller on another task's socket waited out the rest of it -- 101 ms
+// for each request on a kept HTTP connection (hload -k). The nap begun on
+// CPU 0 itself is the shorter for it (sched_sleep_due).
+static void sched_pollkick() {
+    if (sched_napto && pl_head && cpu_self->id) { sched_napto = 0; __c4_ipi(0); }
+}
+
 // Data has come to a pipe, or its last writer has gone. Their reads run again,
 // and whoever is too late blocks again.
+// ... and to a socket, or it changed (net.c): SYS_EVWAIT's sleepers look
+// again. Its readers are on the poll queue, looked at each ms.
+void sched_netgen() {
+    ++sched_pipegen;
+    sched_pollkick();
+}
+
+// SYS_POLL is about to look at T's fds: what changes after, its sleep sees
+void sched_evmark(struct task *t) {
+    t->evgen = sched_pipegen;
+}
+
 void sched_pipewake(struct vnode *vn) {
     sched_lock();
     ++sched_pipegen;
     while (vn->waiters) sched_wakeup((struct task *)vn->waiters);
+    sched_pollkick();
     sched_unlock();
 }
+
+// ---- alarms (SYS_ALARM) ----
+//
+// A task's SIGALRM at a time of the machine's clock, and again every so
+// often after, as alarm and setitimer's ITIMER_REAL. The tick looks at
+// the soonest only; when it is due, a walk of the table sends each that
+// is due and finds the next. A task blocked or asleep is woken for its
+// handler (ck_kill), and the call it was in runs again after. With no
+// handler, SIGALRM does nothing (ck_default_kills), where POSIX would end
+// the task.
+static int sched_alarm_at;     // the soonest armed alarm's time, 0 none
+
+static void sched_alarms(int now) {
+    struct task *n;
+    int next;
+    next = 0;
+    n = task_head;
+    while (n) {
+        if (n->al_at && n->state == TS_ZOMBIE) n->al_at = 0;
+        if (n->al_at && now - n->al_at >= 0) {
+            if (n->al_every) {
+                n->al_at = n->al_at + n->al_every;
+                if (now - n->al_at >= 0) n->al_at = now + n->al_every;
+                if (!n->al_at) n->al_at = 1;
+            } else n->al_at = 0;
+            ck_kill(n->id, CK_SIGALRM);
+        }
+        if (n->al_at && (!next || n->al_at - next < 0)) next = n->al_at;
+        n = n->next;
+    }
+    sched_alarm_at = next;
+}
+
+// T's alarm in MS (0: off; -1: left as it is), again every EVERY ms
+// (0: once). OLD, if given, gets what was left and the interval. The ms
+// that were left.
+int sched_alarm(struct task *t, int ms, int every, int *old) {
+    int now, left;
+    sched_lock();
+    now = __time();
+    left = t->al_at ? t->al_at - now : 0;
+    if (t->al_at && left <= 0) left = 1;
+    if (old) { old[0] = left; old[1] = t->al_every; }
+    if (ms >= 0) {
+        t->al_at = ms > 0 ? now + ms : 0;
+        if (ms > 0 && !t->al_at) t->al_at = 1;
+        t->al_every = ms > 0 && every > 0 ? every : 0;
+        if (t->al_at && (!sched_alarm_at || t->al_at - sched_alarm_at < 0)) {
+            sched_alarm_at = t->al_at;
+            // CPU 0's idle nap ends for it, as for a sleeper (task_state)
+            if (sched_napto && t->al_at - sched_napto < 0 && cpu_self->id) { sched_napto = 0; __c4_ipi(0); }
+        }
+    }
+    sched_unlock();
+    return left;
+}
+
+// a shutdown (sched_halt, below): when it began, its stragglers' last sweep
+int sched_halt_how;
+int sched_halting;
+static int sched_halt_ms;
+enum { SCHED_HALT_GRACE = 3000, SCHED_HALT_SWEEP = 100 };
+static void sched_halt_sweep(struct task *spare, int kill);
 
 // Each ms of the machine's clock, by whoever has the lock first
 static void sched_tick(int now) {
@@ -351,12 +474,20 @@ static void sched_tick(int now) {
     int s;
     sched_tickms = now;
     SCHED_DUE(now);
+    if (sched_alarm_at && now - sched_alarm_at >= 0) sched_alarms(now);
+    // a shutdown's stragglers (sched_halt)
+    if (sched_halting && now - sched_halting >= SCHED_HALT_GRACE && now - sched_halt_ms >= SCHED_HALT_SWEEP) {
+        sched_halt_ms = now;
+        sched_halt_sweep(0, 1);
+    }
     n = pl_head;
     while (n) {
         x = n->qnext;
         sched_unblocked(n);
         n = x;
     }
+    // Alt+Tab, while a game has the display over the desktop (sys.c)
+    if (disp_armed) sys_display_tick();
     // the watch: a walk of the whole table, for what should never be
     if (now - sched_watchms < SCHED_WATCH_MS) return;
     sched_watchms = now;
@@ -661,6 +792,7 @@ int sched_unlock_slow() {
 // spent its slice in the kernel on the task's behalf (SYS_SPAWN).
 void sched_new_slice() {
     sched_slice0 = __c4_cycles();
+    sched_slice0ms[cpu_self->id] = __time();
 }
 
 // ---- picking the next task ----
@@ -699,10 +831,11 @@ static int sched_pipesready(struct task *t) {
     int fd;
     t->evgen = sched_pipegen;
     fd = 0;
-    while (fd < t->fdtop) {
-        f = (struct file *)t->fds[fd];
+    while (fd < FDT(t)->fdtop) {
+        f = (struct file *)FDT(t)->fds[fd];
         if (f && f->vn->type == VN_PIPE && (f->flags & 3) == C4IX_O_RDONLY
             && (f->vn->size > f->vn->rpos || !f->vn->writers)) return 1;
+        if (f && f->vn->type == VN_SOCK && net_readable(f->vn->host)) return 1;
         ++fd;
     }
     return 0;
@@ -720,7 +853,14 @@ int sched_events(struct task *t) {
 // ... asked each ms of a task asleep in SYS_EVWAIT: its ring, which the host
 // writes with no event the kernel sees, and its pipes only if one has changed
 static int sched_evpoll(struct task *t) {
-    int *ring;
+    int *ring, ch;
+    // SYS_POLL's (sys.c): its fds looked at when some pipe or socket has
+    // changed since it last looked, or it polls the console
+    if (t->ev_wait & 4) {
+        ch = t->evgen != sched_pipegen;
+        t->evgen = sched_pipegen;
+        return sys_pollready(t, ch);
+    }
     if (t->ev_wait & 1) {
         ring = (int *)t->ev_ring;
         if (ring && ring[1] != ring[2]) return 1;
@@ -732,7 +872,7 @@ static int sched_evpoll(struct task *t) {
 // loop uses it to cap its nap so a short sleep is not served late.
 int sched_sleep_due(int *pms) {
     struct task *t;
-    int found;
+    int found, w;
 
     found = 0;
     sched_lock();
@@ -740,10 +880,16 @@ int sched_sleep_due(int *pms) {
     t = pl_head;
     while (t) {
         if (t->state == TS_SLEEPING) {
-            if (!found || t->ck_wake - *pms < 0) { *pms = t->ck_wake; found = 1; }
+            // a poll's or EVWAIT's pipes or sockets changed since it last
+            // looked: it is looked at the next ms (sched_tick), which the
+            // nap must not outlast
+            w = (t->ev_wait & 6) && t->evgen != sched_pipegen ? __time() + 1 : t->ck_wake;
+            if (!found || w - *pms < 0) { *pms = w; found = 1; }
         }
         t = t->qnext;
     }
+    // an alarm (sched_alarm): the nap ends for it too
+    if (sched_alarm_at && (!found || sched_alarm_at - *pms < 0)) { *pms = sched_alarm_at; found = 1; }
     sched_unlock();
     return found;
 }
@@ -779,6 +925,48 @@ static char *sched_signame(int sig) {
 //
 // A vfork child's death gives its parent its memory back; a vfork
 // parent's takes the child with it, since what it was running in goes.
+// A group's end (docs/c4ix-threads.md): every thread of leader L, dead
+// with it -- what it was running in goes. Zombies, reaped as a thread's
+// are (task_reap_orphans) once off their CPUs; L's memory waits for them.
+static void task_group_end(struct task *l, int code) {
+    struct task *w;
+    int again;
+    again = 1;
+    while (again) {
+        again = 0;
+        w = task_head;
+        while (w && !again) {
+            if ((w->tflags & TF_THREAD) && w->vfparent == l && w->state != TS_ZOMBIE) {
+                if (!w->killsig) w->killsig = l->killsig;
+                task_zombify(w, code);
+                again = 1;
+            }
+            w = w->next;
+        }
+    }
+}
+
+// CAS, XCHG and FADD (70, 71, 72) on a machine of one CPU, which has no
+// atomics: done here, in the trap, where nothing else runs, as the CPU
+// would (smp.c smp_op: CAS's word at sp[2], what it expects at sp[1],
+// the new value at sp[0]; XCHG's and FADD's word at sp[1], the value at
+// sp[0]); the word as it was. A thread library uses them unasked
+// (docs/c4ix-threads.md).
+static int sched_atomic(int op, int *sp) {
+    int w, v;
+    w = op == 70 ? sp[2] : sp[1];
+    if (mmu_on && !uaccess(w, sizeof(int), 1)) {
+        kprintf("c4ix: task %d: atomic opcode %d on %x, not its memory; killing it\n", sched_cur->id, op, w);
+        task_exit(-1);
+        return 0;
+    }
+    v = *(int *)w;
+    if (op == 70) { if (v == sp[1]) *(int *)w = sp[0]; }
+    else if (op == 71) *(int *)w = sp[0];
+    else *(int *)w = v + sp[0];
+    return v;
+}
+
 void task_zombify(struct task *t, int code) {
     struct task *w;
     int was;
@@ -802,11 +990,20 @@ void task_zombify(struct task *t, int code) {
     task_unborrow(t);
     sys_display_drop(t->id);      // the desktop has the display back
     con_task_gone(t->id);         // ... and the console its line, should it have asked for raw keys
+    // threads: a thread's death that is not its own uthread_exit takes its
+    // group, its leader first (an exit, a fault, a signal), and a leader's
+    // death takes its threads
+    if ((t->tflags & TF_THREAD) && !t->thread_alone && t->vfparent) {
+        w = (struct task *)t->vfparent;
+        if (t->killsig && !w->killsig) w->killsig = t->killsig;
+        task_zombify(w, code);
+    }
+    if (t->nthreads) task_group_end(t, code);
     if (was == TS_VFORK && (w = task_get(t->wait_for)) && w->vfparent == t) task_zombify(w, code);
     w = task_head;
     while (w) {
         if (w->state == TS_WAITING && w->wait_posix &&
-            (w->wait_for == t->id || (w->wait_for == -1 && t->parent == w->id))) {
+            (w->wait_for == t->id || (w->wait_for == -1 && t->parent == w->id && !(t->tflags & TF_THREAD)))) {
             w->wait_posix = 0;
             task_state(w, TS_READY);
             sched_wake = 1;
@@ -901,7 +1098,7 @@ void sched_setnice(struct task *t, int nice) {
 
 // May the task running here go on running here? Only being held or pinned can
 // say no; anything else sched_mine asks is true of it.
-#define SCHED_STAYS(t) (!((t)->tflags & (TF_HELD | TF_PINNED)) || sched_mine(t))
+#define SCHED_STAYS(t) (!((t)->tflags & (TF_HELD | TF_PARKED | TF_PINNED)) || sched_mine(t))
 
 // A task that has woken and is more favoured than T, this CPU's to run:
 // the most favoured, or 0
@@ -1041,6 +1238,11 @@ static void sched_trap(int interval, int trap, int param, int mode, int a, int b
     if (mmu_swapok && d - mmu_lwin >= MMU_LOAD_MS) mmu_balance();
     // the kernel's own memory, tidied now and then once a task has gone
     if (mmu_tidying && d - mmu_tidywhen >= MMU_TIDY_MS) mmu_tidy();
+    // the network card's frames, each ms (net.c): before the queues are
+    // looked at, so that a task waiting for the datagram one brought is
+    // woken now -- after, it waited for the next look, and the idle task's
+    // nap came first (pings of 100 to 300 ms)
+    if ((net_up || net_tcp) && d != net_ms) net_tick(d);
     // the queues: what nothing says has happened (sched_tick)
     if (d != sched_tickms) sched_tick(d);
 
@@ -1066,6 +1268,9 @@ static void sched_trap(int interval, int trap, int param, int mode, int a, int b
     }
     // the stack an execve left, which its handler was standing on
     if (sched_stale_stack) { ufree(sched_stale_stack); sched_stale_stack = 0; }
+    // a thread's that took its program over by execve: its old leader's
+    // memory can go now (sys.c sys_exec_takeover)
+    if (sched_stale_leader) { --sched_stale_leader->nthreads; sched_stale_leader = 0; }
     // The stack guard. A task whose stack pointer is inside the guard,
     // or whose top guard word has been written, ran off the end of its
     // stack: kill it here, before what it wrote under the stack -- some
@@ -1098,6 +1303,8 @@ static void sched_trap(int interval, int trap, int param, int mode, int a, int b
             // A C4KE program. Same door, same argument shape --
             // C4KE's ABI puts the opcode at sp[0] too.
             a = ck_dispatch(param, (int *)sp + 1);
+        } else if (param >= 70 && param <= 72 && smp_ncpu < 2 && sched_cur && sched_cur->privs == PRIV_USER) {
+            a = sched_atomic(param, (int *)sp);
         } else {
             // 89 is FPU. softfp's helpers ask first, so only a program built
             // with c4lc -mfpu gets here, and the machine is why it cannot run
@@ -1122,7 +1329,10 @@ static void sched_trap(int interval, int trap, int param, int mode, int a, int b
     } else if (trap == C4IX_TRAP_PM) {
         sys_pmviolation(param, (int *)sp, (int *)returnpc, &a);
     } else if (trap == C4IX_TRAP_SIGNAL) {
-        sched_interrupt();
+        // the host's SIGTERM is the machine's power button (c4pc's ACPI
+        // one; cli.js's own SIGTERM): shut down, as shutdown does
+        if (param == CK_SIGTERM) sched_halt(0, "the power button");
+        else sched_interrupt();
     } else if (trap == C4IX_TRAP_SEGV) {
         // a page fault: only user mode is translated (mmu.c)
         if (sched_cur && sched_cur->privs == PRIV_USER) mmu_fault(sched_cur, param);
@@ -1155,10 +1365,11 @@ static void sched_trap(int interval, int trap, int param, int mode, int a, int b
     if (fv) {
         n = fv;
         sched_slice0 = acct_in;
+        sched_slice0ms[cpu_self->id] = d;
     }
     else if ((trap == C4IX_TRAP_ILLOP || trap == C4IX_TRAP_PM) && !sched_resched
         && t->state == TS_RUNNING && SCHED_STAYS(t)
-        && (!sched_interval || acct_in - sched_slice0 < sched_turn(t)))
+        && (!sched_interval || (acct_in - sched_slice0 < sched_turn(t) && d - sched_slice0ms[cpu_self->id] < SCHED_TURN_MS * (t->nice < 0 ? 1 - t->nice : 1))))
         n = t;
     // An IPI arrives whatever the mask: a task that masked preemption (an
     // idle loop under sched_lock, a C4KE program's exclusive section)
@@ -1167,7 +1378,7 @@ static void sched_trap(int interval, int trap, int param, int mode, int a, int b
         n = t;
     // a favoured task's turn is several slices
     else if (trap == C4IX_TRAP_HARD_IRQ && t->nice < 0 && t->state == TS_RUNNING && !sched_resched &&
-             sched_mine(t) && acct_in - sched_slice0 < sched_turn(t))
+             sched_mine(t) && acct_in - sched_slice0 < sched_turn(t) && d - sched_slice0ms[cpu_self->id] < SCHED_TURN_MS * (1 - t->nice))
         n = t;
     else {
         n = sched_pick(t);
@@ -1182,6 +1393,7 @@ static void sched_trap(int interval, int trap, int param, int mode, int a, int b
             (trap == C4IX_TRAP_HARD_IRQ || ((trap == C4IX_TRAP_ILLOP || trap == C4IX_TRAP_PM) && !sched_resched)) &&
             smp_idlefor(n) >= 0) n = t;
         sched_slice0 = acct_in;
+        sched_slice0ms[cpu_self->id] = d;
     }
     // (kept, and it was woken in its own trap: it is running, not waiting its turn)
     if (n == t && t->q == Q_READY) { q_off(t); t->state = TS_RUNNING; }
@@ -1417,6 +1629,50 @@ static void sched_interrupt() {
     t->killsig = CK_SIGINT;
     TF_SET(t, TF_SIG);
     task_zombify(t, C4IX_EXIT_INTERRUPTED);
+}
+
+// ---- shutdown ----
+//
+// SYS_SHUTDOWN (shutdown.c: shutdown, poweroff, reboot) and the host's
+// SIGTERM (a PC's power button, c4pc's pc.c) end the machine as the
+// session's last exit does: every program's task goes, init's wait for
+// the shell returns, sched_run ends with no task still to finish, and the
+// kernel task's end (boot.c) unmounts the disks clean and says the
+// machine is done -- off, or restarted (C4IX_EXIT_REBOOT). A program
+// that handles SIGTERM is asked first; what is left after
+// SCHED_HALT_GRACE ms is killed, and so is anything started since.
+
+// every program's task but SPARE: SIGTERM to each (its handler's, or
+// its end), or (KILL) its end
+static void sched_halt_sweep(struct task *spare, int kill) {
+    struct task *t;
+    t = task_head;
+    while (t) {
+        if (t != spare && t->privs == PRIV_USER && t->state != TS_ZOMBIE) {
+            if (!kill) ck_kill(t->id, CK_SIGTERM);
+            else {
+                t->killsig = CK_SIGKILL;
+                TF_SET(t, TF_SIG);
+                task_zombify(t, C4IX_EXIT_INTERRUPTED);
+            }
+        }
+        t = t->next;
+    }
+    sched_wake = 1;
+}
+
+// HOW 0 off, 1 restarted. The caller's own task is spared, to say so and
+// exit; WHY goes in the log. 0, or -1 if a shutdown has begun already.
+int sched_halt(int how, char *why) {
+    int now;
+    if (sched_halting) return 0 - 1;
+    now = __time();
+    sched_halting = now ? now : 1;
+    sched_halt_ms = now;
+    sched_halt_how = how;
+    kprintf("\nc4ix: %s: %s\n", why, how ? "restarting" : "shutting down");
+    sched_halt_sweep(sched_cur && sched_cur->privs == PRIV_USER ? sched_cur : 0, 0);
+    return 0;
 }
 
 // ---- the common face ----
@@ -1861,8 +2117,10 @@ void sched_init(int interval) {
     acct_out = __c4_cycles();
 
     install_trap_handler((int)&sched_trap);
-    // Ctrl-C arrives as a trap through the same handler.
+    // Ctrl-C arrives as a trap through the same handler, and so does the
+    // host's SIGTERM: the power button (sched_halt)
     __c4_signal(__c4_sigint(), (int)&sched_trap);
+    __c4_signal(CK_SIGTERM, (int)&sched_trap);
     if (interval) {
         // Ask c4m to treat the interrupt mask as part of the
         // trapped context, restored by TLEV. That is what lets

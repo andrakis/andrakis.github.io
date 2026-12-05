@@ -4,12 +4,12 @@
 //   ?system=NAME                 which machine to boot (default c4ix): c4ix, c4ke,
 //                                c4dos, c4dos-ladder, wolf3d, wolf3d6, wolf3d-c4ix, doom, doom-full,
 //                                doom1-full, doom2-full, tnt-full, plutonia-full, tyrian, tyrian-full, rott,
-//                                rottreg, quake, quake-full, duke3d, duke3d-full, gui-demo, fb-demo,
+//                                rottreg, quake, quake-full, duke3d, duke3d-full, sw, sw-full, gui-demo, fb-demo,
 //                                snd-demo, raycast -- SYSTEMS below
 //   ?image=URL&disk=URL          any other image and disk instead
 //   ?args=A+B                    more arguments for the system's program, after its
 //                                own: ?system=wolf3d&args=--secrets+--nodeath
-//   ?mhz=N                       how fast the machine runs, paced (default 100)
+//   ?mhz=N                       how fast the machine runs, paced (default 200)
 //   ?snd=0                       no sound card
 //   ?music=gm | midi             the games' music in General MIDI rather than on the
 //                                AdLib: gm plays it with a SoundFont from the Uploads
@@ -21,9 +21,9 @@
 //                                page is cross-origin isolated (serve.mjs --isolate)
 //   ?mmu=1 | 0                   fit an MMU (mmu.js, docs/c4ix-mmu.md), or not: C4IX
 //                                turns it on, and its user tasks each get an address
-//                                space of their own; nothing else uses it. Off
-//                                unless ?mmu=1 (or the Configuration dialog says
-//                                so), for what it costs; the browser checks fit one
+//                                space of their own; nothing else uses it. On by
+//                                default for C4IX's systems (since 2026-12-03);
+//                                ?mmu=0 or the Configuration dialog leaves it out
 //   ?persist=0 | reset           the system's saved files (its store, SYSTEMS' `persist`) are
 //                                not kept between visits / are forgotten first
 //   ?uploads=0                   the Uploads (your own files) are not put on the disk
@@ -150,6 +150,14 @@ const SYSTEMS = {
             argv: ['duke3d.c4r'], mhz: 400, mem: 64, persist: 'duke3d' },
   'duke3d-full': { label: 'Duke Nukem 3D, your files (bare machine)', image: `${IMAGES}/games/duke3d.c4r`,
                    disk: `${IMAGES}/games`, argv: ['duke3d.c4r', '-home'], mhz: 400, mem: 192, persist: 'duke3d' },
+  // Shadow Warrior (games/sw), the shareware episode; and the full game
+  // from the person's own SW.GRP, which the Uploads put on the disk (sw
+  // -home). Read whole, as Duke's: the shareware's GRP is 26 MB, the
+  // registered game's 47 MB.
+  sw: { label: 'Shadow Warrior (bare machine)', image: `${IMAGES}/games/sw.c4r`, disk: `${IMAGES}/games`,
+        argv: ['sw.c4r'], mhz: 400, mem: 128, persist: 'sw' },
+  'sw-full': { label: 'Shadow Warrior, your files (bare machine)', image: `${IMAGES}/games/sw.c4r`,
+               disk: `${IMAGES}/games`, argv: ['sw.c4r', '-home'], mhz: 400, mem: 192, persist: 'sw' },
   'wolf3d-c4ix': { label: 'Wolfenstein 3D (C4IX, direct)', image: `${IMAGES}/c4ix32.c4r`, disk: `${IMAGES}/disk`,
                    argv: ['c4ix32.c4r', '-e', 'persist -d 60 &', '-e', 'wolf3d --direct'], persist: 'c4ix', mhz: 400, mmu: true },
   'gui-demo': { label: 'GUI demo (bare machine)', image: `${IMAGES}/gui-demo.c4r`, disk: null, argv: ['gui-demo.c4r'] },
@@ -196,10 +204,10 @@ const sys = params.get('image')
   ? { image: params.get('image'), disk: params.get('disk'), argv: [params.get('image').split('/').pop()] }
   : SYSTEMS[which] || SYSTEMS.c4ix;
 
-// The MMU: off unless asked for (?mmu=1), since what it costs is what the
-// games feel (docs/c4ix-mmu.md 12); a site may fit one by default
-// (site.js), on a system that has one. The tests ask for it.
-const mmuDefault = !!sys.mmu && SITE.mmu === true;
+// The MMU: fitted by default on a system that has one (C4IX's), since
+// 2026-12-03; ?mmu=0 leaves it out, and a site may (site.js `mmu: false`).
+// Until then it was off for its cost (docs/c4ix-mmu.md 12).
+const mmuDefault = !!sys.mmu && SITE.mmu !== false;
 
 const status = $('status');
 const kbd = $('kbd');
@@ -230,10 +238,10 @@ const opts = {
   argv: sys.argv.concat(extraArgs),
   terminal: term,
   display: canvas,
-  // 100 MHz: the interpreter manages well over that on a desktop, an idle
-  // machine sleeps whatever the figure, and at c4bb's 20 a full-screen
-  // program in the C4IX desktop managed a few frames a second.
-  mhz: Number(params.get('mhz')) || sys.mhz || 100,
+  // 200 MHz (100 until 2026-12-03): the interpreter manages well over that
+  // on a desktop, an idle machine sleeps whatever the figure, and at c4bb's
+  // 20 a full-screen program in the C4IX desktop managed a few frames a second.
+  mhz: Number(params.get('mhz')) || sys.mhz || 200,
   unpaced: params.has('fast') || !!sys.unpaced,
   realtime: params.get('realtime') !== '0',
   fpu: params.get('fpu') !== '0',
@@ -252,6 +260,9 @@ const opts = {
   persistReset: params.get('persist') === 'reset',
   uploads: params.get('uploads') === '0' ? null : UPLOADS,
   uploadsHome: !!sys.uploadsHome,
+  // a network card (net.js) on a hub that is the tabs of this page (a
+  // BroadcastChannel): ?net=N makes this tab machine N, 10.4.0.N+1
+  net: params.get('net') ? { channel: 'c4net', id: Math.max(1, Math.min(253, Number(params.get('net')) || 1)) } : null,
 };
 // Configuration: the URL's parameters (above) as a form. OK writes the ones
 // that differ from their defaults into the URL, keeps any it does not know,
@@ -262,11 +273,13 @@ const CONFIG = [
   { key: 'system', label: 'System', kind: 'select', def: 'c4ix', tab: 'machine',
     options: Object.entries(SYSTEMS).map(([k, s]) => [k, s.label]) },
   { key: 'mhz', label: 'Speed (MHz)', kind: 'text', tab: 'machine', options: ['20', '50', '100', '200', '400', '800'],
-    help: `paced to this clock; empty is the system's own (${sys.mhz || 100})` },
+    help: `paced to this clock; empty is the system's own (${sys.mhz || 200})` },
   { key: 'cpus', label: 'Processors', kind: 'text', tab: 'machine', options: ['1', '2', '4', '8'],
     help: 'empty or 1 is one; more are simulated, taking turns' },
   { key: 'parallel', label: 'A thread each', kind: 'flag', tab: 'machine',
     help: 'several processors at once, each on a worker (needs the page cross-origin isolated)' },
+  { key: 'net', label: 'Network', kind: 'text', tab: 'machine', options: ['', '1', '2', '3'],
+    help: "empty: no network card; N: one, this tab machine N (10.4.0.N+1) on a network of this page's tabs -- ping vm2 from the tab that is 1" },
   { key: 'mmu', label: 'MMU', kind: 'select', tab: 'machine', def: mmuDefault ? '1' : '0',
     options: [['0', 'off'], ['1', 'on: C4IX gives each program its own memory']],
     help: 'paged memory with protection: a program that writes where it should not is stopped, and nothing else is hurt (C4IX only)' },

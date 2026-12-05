@@ -115,8 +115,24 @@ VARIABLE PPOUT                           \ where survivors go
 \ macro's own expansion has been fully rescanned and it may expand again.
 : MARK ( m -- t ) {: m | t -- t :}
    TOK ALLOT: TO t  EndMac t t.kind !  m t t.val !
-   0 t t.len !  0 t t.line !  0 t t.adj !  0 t t.file !  t ;
+   0 t t.len !  0 t t.line !  0 t t.adj !  0 t t.file !  0 t t.su !  t ;
 : PP-UNMARK ( t -- )  t.val @ ?DUP IF 0 SWAP m.busy ! THEN ;
+\ A name met while its macro is busy is painted for good (C99 6.10.3.4p2,
+\ gcc's NO_EXPAND): ADJ-BLUE in its t.adj, beside the lexer's bits.
+\ Without it, a name that went through an argument came out plain once
+\ the argument's own markers had surfaced, and the rescan expanded it
+\ again -- ping.c's `#define hostname (G.hostname)`, G a macro too, in
+\ xhost2sockaddr(hostname, 0). Tokens are copied (RELINE) before they
+\ enter the stream, so painting one in place touches no macro's body.
+\ c4lc-pp's pp:blue.
+4 CONSTANT ADJ-BLUE
+: BLUE? ( t -- f )  t.adj @ ADJ-BLUE AND ;
+\ the macro an Id names, or 0 if none may expand: a busy one paints it
+: EXPANDABLE ( t -- m|0 ) {: t | m -- m :}
+   t BLUE? IF 0 EXIT THEN
+   t t.val @ t t.len @ MAC-FIND TO m
+   m IF m m.busy @ IF t t.adj @ ADJ-BLUE OR t t.adj !  0 TO m THEN THEN
+   m ;
 : PP-SETTLE ( -- )                       \ retire any markers on top
    BEGIN PP# 0> IF PP-TOP t.kind @ EndMac = ELSE 0 THEN WHILE
       PP-POP PP-UNMARK
@@ -158,10 +174,24 @@ SPELL Switch switch   SPELL Case case      SPELL Default default
 SPELL Do do      SPELL Attribute __attribute__
 SPELL Constructor constructor  SPELL Destructor destructor
 
+\ a string's value as a literal: in quotes, its " and \ escaped
+: PP-QUOTE ( a u -- a' u' ) {: a u | d n c -- a' u' :}
+   u 2* 2 + ALLOT: TO d   34 d C!  1 TO n
+   u 0 ?DO
+      a I + C@ TO c
+      c 34 = c 92 = OR IF 92 d n + C!  n 1+ TO n THEN
+      c d n + C!  n 1+ TO n
+   LOOP
+   34 d n + C!  d n 1+ ;
+\ A literal is spelled as the source spelled it (t.sa/t.su, lex.f): a
+\ string or character constant with its quotes, a number in its own base
+\ with its suffix. Only one pp made itself (# and __LINE__, __FILE__)
+\ is spelled from its value -- c4lc-pp.lisp's pp:spell.
 : PP-SPELL ( t -- a u ) {: t | k -- a u :}
+   t t.su @ IF t t.sa @ t t.su @ EXIT THEN
    t t.kind @ TO k
    k Id  = IF t t.val @ t t.len @ EXIT THEN
-   k Str = IF t t.val @ t t.len @ EXIT THEN
+   k Str = IF t t.val @ t t.len @ PP-QUOTE EXIT THEN
    k NUMK? IF t t.val @ N>TEXT EXIT THEN
    k CELLS SPOFF + @ SPBUF +  k CELLS SPLEN + @ ;
 
@@ -170,16 +200,21 @@ CREATE SPL 8192 ALLOT   VARIABLE SPLN
 : SPL+ ( a u -- )
    DUP SPLN @ + 8192 > IF ." c4fc: stringize buffer full" CR ABORT THEN
    DUP >R  SPL SPLN @ +  SWAP MOVE  R> SPLN +! ;
-\ Space-separated, which is what cpp does for the shapes that occur in
-\ a macro argument; its full whitespace rule is subtler and unused here.
+\ #x: one space wherever the source had white space between two of the
+\ argument's tokens, none elsewhere (C 6.10.3.2, and gcc). A literal's
+\ spelling goes in as it is, quotes and backslashes too: the string's
+\ VALUE is that text.
 : PP-SPELL-LIST ( v -- a u ) {: v -- a u :}
    SPL-RESET
-   v V# 0 ?DO  I 0> IF S"  " SPL+ THEN  I v V@ PP-SPELL SPL+  LOOP
+   v V# 0 ?DO
+      I 0> IF I v V@ t.adj @ ADJ-WHITE AND IF S"  " SPL+ THEN THEN
+      I v V@ PP-SPELL SPL+
+   LOOP
    SPL SPLN @ PP-STR ;
 : STR-TOK ( a u t -- t' ) {: a u t | n -- n :}   \ a Str token at t's place
    TOK ALLOT: TO n
    Str n t.kind !  a n t.val !  u n t.len !
-   t t.line @ n t.line !  0 n t.adj !  t t.file @ n t.file !  n ;
+   t t.line @ n t.line !  0 n t.adj !  t t.file @ n t.file !  0 n t.su !  n ;
 \ a ## b: splice the spellings and lex the result, which is how a paste
 \ can make an identifier, a number or an operator without pp knowing
 \ which it made.
@@ -323,8 +358,7 @@ DEFER PP-BUILTIN ( t -- t' )
                ELSE PP-POP PP-EMIT THEN
             THEN
          ELSE
-            t t.val @ t t.len @ MAC-FIND TO m
-            m IF m m.busy @ IF 0 TO m THEN THEN
+            t EXPANDABLE TO m
             m IF t m PP-APPLY ELSE t PP-BUILTIN PP-EMIT THEN
          THEN
       ELSE t PP-EMIT THEN THEN
@@ -367,6 +401,24 @@ VARIABLE ARG-LIM   -1 ARG-LIM !
    t t.kind @ Id <> IF 0 EXIT THEN
    t t.val @ t t.len @ ps as PP-ARGFOR ;
 
+\ A chain of pastes, A ## B ## C (C99 6.10.3.3; Busybox's xatonum.h
+\ writes xstrto##UT##_range_sfx). Each operand is the raw argument when
+\ it is a parameter, or the token itself. The first goes out whole; each
+\ next one's first token is pasted onto the last token out, and the rest
+\ of it follows. An empty argument is a placemarker: it pastes to
+\ nothing, and an operand after it is not pasted onto what went out
+\ before the chain. c4lc-pp's pp:pasteonto is the same.
+: PASTE-OPND ( t params args -- v ) {: t ps as | v -- v :}
+   t ps as PARAM-OF TO v
+   v 0= IF 1 NEW-VEC TO v  t v V, THEN  v ;
+\ operand V onto R; PE says the left side is a placemarker
+: PASTE-ONTO ( r pe v -- pe' ) {: r pe v | lt pv -- pe' :}
+   v V# 0= IF pe EXIT THEN
+   pe IF v V# 0 ?DO I v V@ r V, LOOP 0 EXIT THEN
+   r V# 1- r V@ TO lt   r V# 1- r v.len !
+   lt 0 v V@ PP-PASTE TO pv  pv V# 0 ?DO I pv V@ r V, LOOP
+   v V# 1 ?DO I v V@ r V, LOOP  0 ;
+
 \ The variadic parameter of the macro PP-SUBST is filling, or 0.
 VARIABLE PP-VA   0 PP-VA !
 \ Is token T the name of that parameter?
@@ -384,7 +436,7 @@ VARIABLE PP-VA   0 PP-VA !
 \ comma with it, and otherwise the comma stays and the raw argument
 \ follows, as in gcc.
 : PP-SUBST ( body params args eargs -- v )
-   {: body ps as eas | r i t nx sa lt rt pv -- r :}
+   {: body ps as eas | r i t nx sa pe pv -- r :}
    16 NEW-VEC TO r   0 TO i
    BEGIN i body V# < WHILE
       i body V@ TO t
@@ -405,10 +457,13 @@ VARIABLE PP-VA   0 PP-VA !
                i 3 + TO i
             ELSE
             i 2 + body V# < IF
-               t ps as PARAM-OF t LAST-OF TO lt
-               i 2 + body V@  DUP ps as PARAM-OF SWAP FIRST-OF TO rt
-               lt rt PP-PASTE TO pv  pv V# 0 ?DO I pv V@ r V, LOOP
-               i 3 + TO i
+               r -1 t ps as PASTE-OPND PASTE-ONTO TO pe
+               i 2 + TO i
+               BEGIN
+                  r pe  i body V@ ps as PASTE-OPND  PASTE-ONTO TO pe
+                  i 1+ TO i
+                  i 1+ body V# < IF i body V@ t.kind @ HashHash = ELSE 0 THEN
+               WHILE i 1+ TO i REPEAT
             ELSE t r V,  i 1+ TO i THEN
             THEN
          ELSE
@@ -576,7 +631,7 @@ VARIABLE PP-PVAR
    i v V@ t.kind @ Dot =  i 1+ v V@ t.kind @ Dot = AND  i 2 + v V@ t.kind @ Dot = AND ;
 : VA-TOK ( t -- t' ) {: t | n -- n :}         \ an Id __VA_ARGS__ at t's place
    t TOK-COPY TO n
-   Id n t.kind !  S" __VA_ARGS__" PP-STR n t.len ! n t.val !  0 n t.adj !  n ;
+   Id n t.kind !  S" __VA_ARGS__" PP-STR n t.len ! n t.val !  0 n t.adj !  0 n t.su !  n ;
 : PP-PARAMS ( v i -- params i' ) {: v i | ps t k -- ps i :}
    16 NEW-VEC TO ps   0 PP-PVAR !
    BEGIN i v V# < WHILE
@@ -600,7 +655,7 @@ VARIABLE PP-PVAR
    v V# 0= IF ." c4fc: #define needs a name" CR ABORT THEN
    0 v V@ TO n
    n t.kind @ Id <> IF ." c4fc: #define needs a name" CR ABORT THEN
-   n t.adj @ IF
+   n t.adj @ ADJ-PAREN AND IF
       v 2 PP-PARAMS TO i TO ps
       n t.val @ n t.len @ ps  v i V-TAIL MAC-DEF
       PP-PVAR @  MACROS DUP V# 1- SWAP V@  m.var !
@@ -685,7 +740,7 @@ CREATE IPATH 1024 ALLOT
    ex V# 0= IF ." c4fc: #include needs a file" CR ABORT THEN
    0 ex V@ TO n
    n t.kind @ Str <> IF ." c4fc: #include needs a quoted name or a bracketed one" CR ABORT THEN
-   n t.val @ n t.len @ n t.adj @ PP-RESOLVE PP-LEX-INCLUDE V-NOEOF PP-PUSHV ;
+   n t.val @ n t.len @ n t.adj @ ADJ-PAREN AND PP-RESOLVE PP-LEX-INCLUDE V-NOEOF PP-PUSHV ;
 
 CDIRECTIVE ifdef   D-IFDEF
 CDIRECTIVE ifndef  D-IFNDEF
@@ -742,8 +797,7 @@ DIRECTIVE  error   D-ERROR
       PP-SKIPPING? IF                     \ inside a dead branch
       ELSE
       k Id = IF
-         t t.val @ t t.len @ MAC-FIND TO m
-         m IF m m.busy @ IF 0 TO m THEN THEN
+         t EXPANDABLE TO m
          m IF t m PP-APPLY ELSE t PP-BUILTIN PP-EMIT THEN
       ELSE t PP-EMIT THEN
       THEN THEN THEN THEN

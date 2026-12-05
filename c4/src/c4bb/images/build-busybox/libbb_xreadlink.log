@@ -1,0 +1,6 @@
+;;   tree: folded 49 - inlined 0 - spliced 0 ( 0 with an exit label) - dropped 29 functions
+warning: passing argument 1 of readlink discards const qualifier (in function xmalloc_readlink)
+warning: passing argument 1 of realpath discards const qualifier (in function xmalloc_realpath)
+;; c4opt: 630 -> 605 instructions in 2 rounds
+;;   fold 18  mul->shl 0  adj0 0  jmp-next 0  threaded 2  dead 1  tail 0  fused 0
+;; c4lc: third_party/busybox/libbb/xreadlink.c - 31037 bytes - src/c4bb/images/build-busybox/libbb_xreadlink.c4o

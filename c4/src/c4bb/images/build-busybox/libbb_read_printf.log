@@ -1,0 +1,5 @@
+;;   tree: folded 52 - inlined 0 - spliced 0 ( 0 with an exit label) - dropped 29 functions
+warning: passing argument 1 of open discards const qualifier (in function xmalloc_open_read_close)
+;; c4opt: 561 -> 524 instructions in 2 rounds
+;;   fold 21  mul->shl 0  adj0 0  jmp-next 0  threaded 2  dead 1  tail 0  fused 0
+;; c4lc: third_party/busybox/libbb/read_printf.c - 30433 bytes - src/c4bb/images/build-busybox/libbb_read_printf.c4o
