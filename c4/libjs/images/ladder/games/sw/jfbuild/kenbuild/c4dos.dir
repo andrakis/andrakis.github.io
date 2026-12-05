@@ -1,7 +1,0 @@
-rsrc/
-src/
-tools/
-Makefile
-Makefile.deps
-Makefile.msvc
-c4dos.dir

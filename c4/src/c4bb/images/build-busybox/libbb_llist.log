@@ -1,5 +1,0 @@
-;;   tree: folded 49 - inlined 0 - spliced 0 ( 0 with an exit label) - dropped 29 functions
-warning: passing argument 2 of strcmp discards const qualifier (in function llist_find_str)
-;; c4opt: 223 -> 223 instructions in 1 rounds
-;;   fold 0  mul->shl 0  adj0 0  jmp-next 0  threaded 1  dead 0  tail 0  fused 0
-;; c4lc: third_party/busybox/libbb/llist.c - 28111 bytes - src/c4bb/images/build-busybox/libbb_llist.c4o

@@ -1,5 +1,0 @@
-;;   tree: folded 49 - inlined 0 - spliced 0 ( 0 with an exit label) - dropped 29 functions
-warning: passing argument 2 of sigaction discards const qualifier (in function sigaction_set)
-;; c4opt: 300 -> 297 instructions in 2 rounds
-;;   fold 0  mul->shl 0  adj0 0  jmp-next 0  threaded 0  dead 0  tail 0  fused 0
-;; c4lc: third_party/busybox/libbb/signals.c - 28887 bytes - src/c4bb/images/build-busybox/libbb_signals.c4o

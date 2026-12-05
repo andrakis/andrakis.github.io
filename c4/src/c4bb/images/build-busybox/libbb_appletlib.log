@@ -1,5 +1,0 @@
-;;   tree: folded 65 - inlined 0 - spliced 0 ( 0 with an exit label) - dropped 29 functions
-warning: passing argument 1 of strlen discards const qualifier (in function busybox_main)
-;; c4opt: 1274 -> 1132 instructions in 2 rounds
-;;   fold 84  mul->shl 0  adj0 0  jmp-next 0  threaded 2  dead 4  tail 0  fused 0
-;; c4lc: third_party/busybox/libbb/appletlib.c - 37839 bytes - src/c4bb/images/build-busybox/libbb_appletlib.c4o

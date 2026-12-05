@@ -1,8 +1,0 @@
-;;   tree: folded 49 - inlined 0 - spliced 0 ( 0 with an exit label) - dropped 28 functions
-warning: passing argument 1 of strtoull discards const qualifier (in function bb_strtoull)
-warning: passing argument 1 of strtoll discards const qualifier (in function bb_strtoll)
-warning: passing argument 1 of strtoul discards const qualifier (in function bb_strtoul)
-warning: passing argument 1 of strtol discards const qualifier (in function bb_strtol)
-;; c4opt: 527 -> 506 instructions in 2 rounds
-;;   fold 0  mul->shl 0  adj0 0  jmp-next 0  threaded 0  dead 0  tail 0  fused 0
-;; c4lc: third_party/busybox/libbb/bb_strtonum.c - 30141 bytes - src/c4bb/images/build-busybox/libbb_bb_strtonum.c4o

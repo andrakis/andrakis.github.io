@@ -1,4 +1,0 @@
-;;   tree: folded 49 - inlined 0 - spliced 0 ( 0 with an exit label) - dropped 29 functions
-;; c4opt: 62 -> 60 instructions in 2 rounds
-;;   fold 0  mul->shl 0  adj0 0  jmp-next 0  threaded 0  dead 2  tail 0  fused 0
-;; c4lc: third_party/busybox/libbb/safe_poll.c - 26863 bytes - src/c4bb/images/build-busybox/libbb_safe_poll.c4o

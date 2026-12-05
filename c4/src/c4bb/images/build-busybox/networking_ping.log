@@ -1,5 +1,0 @@
-;;   tree: folded 58 - inlined 0 - spliced 0 ( 0 with an exit label) - dropped 28 functions
-warning: passing argument 1 of puts discards const qualifier (in function unpack_tail)
-;; c4opt: 3130 -> 2568 instructions in 4 rounds
-;;   fold 144  mul->shl 0  adj0 0  jmp-next 0  threaded 2  dead 1  tail 0  fused 0
-;; c4lc: third_party/busybox/networking/ping.c - 47407 bytes - src/c4bb/images/build-busybox/networking_ping.c4o
